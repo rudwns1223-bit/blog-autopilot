@@ -259,14 +259,19 @@ def google_trends_kr() -> list:
 LLM_META = {}
 
 
+RETRY_CODES = {429, 500, 502, 503, 504, 529}   # 한도 초과 + 서버 붐빔(일시적)
+
+
 def _post_with_retry(do_request, label: str, retries: int = 2):
-    """무료 한도(429)에 걸리면 4초 쉬고 최대 2번 더 시도"""
+    """무료 한도(429)·서버 붐빔(503 등)이면 몇 초 쉬고 최대 2번 더 시도"""
     for attempt in range(retries + 1):
         r = do_request()
-        if r.status_code != 429 or attempt == retries:
+        if r.status_code not in RETRY_CODES or attempt == retries:
             return r
-        st.toast(f"⏳ {label} 무료 한도에 걸렸어요. 4초 뒤 다시 시도할게요 ({attempt + 1}/{retries})")
-        time.sleep(4)
+        why = "무료 한도에 걸렸어요" if r.status_code == 429 else "서버가 붐벼요"
+        wait = 4 + attempt * 2
+        st.toast(f"⏳ {label} {why}. {wait}초 뒤 다시 시도할게요 ({attempt + 1}/{retries})")
+        time.sleep(wait)
     return r
 
 
@@ -297,7 +302,7 @@ def _gemini(model, api_key, system, user, temperature, max_tokens, images, searc
     r = None
     for m, srch in tries:
         r = _gemini_once(m, api_key, system, user, temperature, max_tokens, images, srch)
-        if r.status_code == 429:
+        if r.status_code in RETRY_CODES:
             continue
         break
     if r.status_code >= 400:
@@ -962,7 +967,7 @@ with st.sidebar:
         if provider == "Gemini":
             ai_key = st.text_input("Gemini API Key", secret("GEMINI_API_KEY"), type="password")
             model = st.selectbox("모델", GEMINI_MODELS + ["직접 입력"])
-            gemini_fallback = st.checkbox(f"한도 초과(429) 시 {GEMINI_FALLBACK}로 자동 전환", value=True)
+            gemini_fallback = st.checkbox(f"한도 초과·서버 붐빔 시 {GEMINI_FALLBACK}로 자동 전환", value=True)
         elif provider == "Groq":
             ai_key = st.text_input("Groq API Key", secret("GROQ_API_KEY"), type="password")
             model = st.selectbox("모델", GROQ_MODELS + ["직접 입력"])
@@ -971,7 +976,7 @@ with st.sidebar:
             model = st.selectbox("모델", CLAUDE_MODELS + ["직접 입력"])
         if model == "직접 입력":
             model = st.text_input("모델 ID")
-        st.caption("무료 한도에 걸리면 4초 쉬고 최대 2번 자동으로 다시 시도해요.")
+        st.caption("무료 한도·서버 붐빔이면 잠깐 쉬고 최대 2번 자동으로 다시 시도해요.")
 
     has_searchad = all([sa_cid, sa_acc, sa_sec])
     has_naver = all([nv_id, nv_sec])
@@ -1004,7 +1009,10 @@ with tab1:
         month = st.selectbox("시즌(월)", list(range(1, 13)), index=date.today().month - 1,
                              format_func=lambda m: f"{m}월")
     with c2:
-        region = st.text_input("지역 (선택)", placeholder="예: 성수, 강남, 일산")
+        region = st.text_input("지역 (선택)", placeholder="예: 성수, 공릉역, 일산",
+                               help="동네·역 이름만 적으세요. '돈까스' 같은 메뉴는 오른쪽 시드 키워드에 넣어요.")
+        if len(region.split()) > 1:
+            st.caption("⚠️ 지역에는 동네 이름만 적어주세요. 메뉴는 오른쪽 시드 키워드 칸에 넣어야 키워드가 자연스럽게 조합돼요.")
         min_vol = st.number_input("최소 월간 검색량", 0, 1_000_000, 1000, step=500)
     with c3:
         sig = (category, month, region)
