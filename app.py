@@ -362,14 +362,14 @@ def call_llm(provider: str, model: str, api_key: str, system: str, user: str,
 
 
 def prepare_images(files) -> list:
-    """업로드 사진 → 긴 변 1024px JPEG(base64)로 줄여 토큰 절약"""
+    """업로드 사진 → 긴 변 1536px JPEG(base64)로 줄여 토큰 절약"""
     from PIL import Image, ImageOps
     import io
     out = []
     for f in files or []:
         try:
             im = ImageOps.exif_transpose(Image.open(f)).convert("RGB")
-            im.thumbnail((1024, 1024))
+            im.thumbnail((1536, 1536))   # 메뉴판·키오스크 글자를 읽을 수 있게
             buf = io.BytesIO()
             im.save(buf, format="JPEG", quality=80)
             out.append((f.name, base64.b64encode(buf.getvalue()).decode()))
@@ -501,7 +501,16 @@ REVIEW_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야.
 - [상위 노출 글]이 공통으로 다루는 정보(시세, 상차림비, 주차 정산, 웨이팅 시간대 등)를 확인해서, 메모에 있으면 빠짐없이 넣고 없으면 그중 꼭 필요한 1~3개만 [✍️ 확인 필요]로 둔다.
 - 앞뒤가 모순되면 안 된다. 동행인 호칭은 메모에 쓴 그대로, 없으면 쓰지 마.
 
+[메모 다루기]
+- 메모 문장을 그대로 붙이지 말고 말투 가이드의 어미로 바꿔 쓴다. '~했음', '~였다' 같은 메모체를 본문에 남기지 마.
+- 메모에 없는 경험(손님이 많았다, 자리가 찼다, 분위기가 어땠다 등)은 쓰지 마. 말투 샘플 속 경험은 이번 가게와 무관하다.
+
+[가게 정보 블록]
+- 가게 이름·가격이 [가게 정보], 메모, 사진(간판·키오스크·메뉴판·영수증)에서 확인되면 채운다. 모르는 칸만 모아서 한 줄 [✍️ 확인 필요: …]로.
+
 [사진]
+- 사진 표시를 3개 이상 연달아 몰아두지 마. 사진 1~2장마다 그 사진에 실제로 보이는 내용을 한두 문장으로 풀어 쓴다.
+- 비슷한 사진이 여러 장이면 본문에는 대표 사진만 넣고, 나머지는 본문 맨 끝에 '[📷 추가 사진 후보: 파일명, 파일명]' 한 줄로 모은다.
 - 사진이 첨부되면: 메뉴판 사진은 메뉴명과 가격을 정확히 읽어 쓰고, 음식·매장 사진은 실제로 보이는 요소만 묘사한다.
 - 각 사진이 들어갈 자리에 [📷 사진: 파일명 - 한 줄 설명]을 넣는다. 파일명은 주어진 실제 파일명을 그대로. 사진마다 한 번씩, 내용 흐름에 맞는 순서로.
 - 사진 내용을 볼 수 없고 파일명만 주어지면, 파일명 순서대로 자리만 배치하고 설명은 메모에 있는 내용으로만 쓴다.
@@ -542,9 +551,10 @@ NOORI_STYLE_GUIDE = """- 문단: 의미 단위로 1~2문장마다 문단을 나�
 - 내 행동을 '~해 주었어요'처럼 귀엽게 말한다 (주문해 주었어요, 흡입해 주었어요).
 - 메뉴는 '메뉴명 : 13,900원' 형식으로 가격을 따로 한 줄에 적은 뒤 설명한다.
 - 구성이 여러 개면 하나씩 짚으며 식감을 묘사한다 (겉바속촉, 아삭하니, 짭조름하면서도 바삭).
-- 말장난과 위트를 가끔 섞는다: '한 SWEET 해서', 'TOP-tier', '절친들이 다 모였어요-', '말해 뭐해', '안 비밀 ㅋ', '요게 요물이었어요'.
+- 말장난과 위트를 가끔 섞는다: 영어 단어를 섞은 말장난, 반찬·소스를 사람처럼 부르는 표현, 짧은 감탄 한마디. 매번 그 글의 음식에 맞는 새 표현을 만든다.
 - 같은 구조를 반복하는 리듬 문장을 좋아한다 (돈가스 하면 역시 우스타소스 / 우스타소스는 역시 돈가스).
-- 마무리는 반복 리듬으로 확신 있게: "○○ 잘하는 집 맞아요. / ○○에도 진심인 집 맞아요. // 다 맞는 곳입니다."
+- 마무리는 같은 어미를 세 번 반복하는 리듬 문장 + 가게 이름으로 확신 있게 끝낸다. 문장 내용은 이번 글의 실제 경험으로 새로 쓴다.
+- 중요: 예전 글의 문장·표현을 그대로 가져다 쓰지 않는다. 내 블로그 안에서 문장이 겹치면 네이버가 유사 문서로 본다.
 - 해시태그는 지역+맛집 조합 5~8개."""
 
 NOORI_STYLE_SAMPLE = """오늘은 공릉역에 위치한
@@ -692,7 +702,7 @@ INFO_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. �
 POLISH_PROMPT = """너는 꼼꼼한 블로그 편집자야. [근거 자료]와 [원고]를 대조해서 발행 가능한 최종본으로 다듬는다.
 1. 근거 자료(메모·가게 정보·사진·출처·검색 결과)에 없는 구체적 사실을 지운다: 인테리어·조명·응대·서비스·웨이팅·주차·가격·술·동행인·시설 등. 꼭 필요한 정보 자리만 [✍️ 확인 필요: 무엇]으로 남긴다.
 2. 앞뒤가 모순되는 내용을 바로잡는다.
-3. 어색한 AI 말투·번역투·과장된 미사여구를 담백한 구어체로 바꾼다. '~답니다'는 2번까지만.
+3. 어색한 AI 말투·번역투·과장된 미사여구, '~했음/~였다' 같은 메모체를 담백한 구어체로 바꾼다. '~답니다'는 2번까지만.
 4. 근거 있는 내용, 사진 자리 표시([📷 ...], [🖼️ ...]), 출처 번호, 말투 습관은 그대로 둔다. 새 사실은 절대 추가하지 않는다.
 5. 의미 단위로 1~2문장마다 문단을 나눈다.
 
@@ -717,8 +727,11 @@ def polish_post(post: dict, evidence: str, kw: str, images=None) -> dict:
                       if post.get(k) or k in ("제목", "본문"))
     if not post.get("제목") and post.get("제목목록"):
         draft = draft.replace("===제목===\n", "===제목===\n" + "\n".join(post["제목목록"]), 1)
+    copied = copied_from_sample(post.get("본문", ""))
+    copy_note = ("\n\n[예전 글과 똑같은 문장 — 뜻은 살리되 반드시 새 표현으로 바꿀 것. 근거 없는 경험이면 지울 것]\n" +
+                 "\n".join(f"- {c}" for c in copied)) if copied else ""
     raw = call_llm(provider, model, ai_key, POLISH_PROMPT,
-                   f"[근거 자료]\n{evidence.strip() or '(없음)'}\n\n[원고]\n{draft}",
+                   f"[근거 자료]\n{evidence.strip() or '(없음)'}\n\n[원고]\n{draft}{copy_note}",
                    temperature=0.3, max_tokens=8000, images=images if provider != "Groq" else None,
                    fallback=gemini_fallback)
     new = parse_post(raw)
@@ -902,6 +915,18 @@ def parse_post(text: str) -> dict:
     return parts
 
 
+def copied_from_sample(body: str, n: int = 12) -> list:
+    """예전 글(말투 샘플)과 공백 빼고 12글자 이상 똑같이 겹치는 문장 찾기 → 유사문서 위험"""
+    ref = re.sub(r"\s", "", (secret("MY_STYLE_SAMPLE") or "") + NOORI_STYLE_SAMPLE)
+    grams = {ref[i:i + n] for i in range(max(len(ref) - n + 1, 0))}
+    hits = []
+    for sent in re.split(r"(?<=[.!?~:)])\s+|\n+", body):
+        t = re.sub(r"\s", "", sent)
+        if len(t) >= n and any(t[i:i + n] in grams for i in range(len(t) - n + 1)):
+            hits.append(sent.strip())
+    return hits
+
+
 def quality_check(body: str, kw: str, photos: int) -> dict:
     no_space = re.sub(r"\s", "", body)
     kw_count = body.count(kw) if kw else 0
@@ -914,7 +939,9 @@ def quality_check(body: str, kw: str, photos: int) -> dict:
         tone_hits.append(f"~답니다 {dap}회")
     blanks = re.findall(r"\[✍️[^\]]*\]", body)
     photo_marks = re.findall(r"\[📷[^\]]*\]", body)
+    copied = copied_from_sample(body)
     return {
+        "예전 글과 겹침": copied,
         "글자수(공백제외)": len(no_space),
         "키워드 반복": kw_count,
         "AI 말투": tone_hits,
@@ -1251,6 +1278,9 @@ def show_post(post: dict, kw: str, key: str, photos_target: int = 0):
     m3.metric("AI 말투", f"{len(q['AI 말투'])}건", "깔끔" if not q["AI 말투"] else "수정 필요",
               delta_color="normal" if not q["AI 말투"] else "inverse")
     m4.metric("확인 필요 빈칸", f"{len(q['직접 채울 빈칸'])}곳")
+    if q["예전 글과 겹침"]:
+        st.error(f"⚠️ 예전 블로그 글과 똑같은 문장 {len(q['예전 글과 겹침'])}개 — 그대로 올리면 네이버가 유사 문서로 볼 수 있어요. "
+                 "'검수 및 다듬기'를 누르거나 직접 바꿔주세요:\n\n" + "\n".join(f"- {h}" for h in q["예전 글과 겹침"][:8]))
     if q["AI 말투"]:
         st.warning("AI 말투 발견: " + ", ".join(sorted(set(q["AI 말투"]))) + " → '검수 및 다듬기'를 누르거나 직접 고쳐주세요.")
     return q
@@ -1369,10 +1399,11 @@ with tab2:
         style, guide = "", ""
         if use_my_style:
             guide = NOORI_STYLE_GUIDE
-            style = secret("MY_STYLE_SAMPLE") or NOORI_STYLE_SAMPLE
-            with st.expander("말투 규칙·샘플 보기 / 고치기"):
+            with st.expander("말투 규칙 보기 / 고치기"):
                 guide = st.text_area("말투 규칙", NOORI_STYLE_GUIDE, height=220)
-                style = st.text_area("말투 샘플", style, height=200)
+                send_sample = st.checkbox("예전 글 샘플도 함께 보내기 (문장을 베낄 위험이 있어 기본은 꺼둠)", value=False)
+                if send_sample:
+                    style = st.text_area("말투 샘플", secret("MY_STYLE_SAMPLE") or NOORI_STYLE_SAMPLE, height=200)
 
         if competitors:
             with st.expander(f"👀 지금 '{kw}' 상위 노출 글 {len(competitors)}개 (요약 포함)"):
