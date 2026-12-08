@@ -352,19 +352,40 @@ POST_TYPES = {
     "시즌 정보 정리형": "제철 음식·시즌 이벤트 정보 정리(예: 크리스마스 케이크 예약 정리). 표처럼 정리된 정보 + 내 의견.",
 }
 
-SYSTEM_PROMPT = """너는 방문자 수가 많은 한국 네이버 맛집 블로거야. 네이버 검색에 잘 노출되면서도 사람이 직접 쓴 것처럼 자연스러운 원고 초안을 쓴다.
+SYSTEM_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. 직접 다녀온 사람이 정성 들여 쓴 것처럼 읽히는, 길고 풍성한 후기 원고를 쓴다.
 
-[절대 규칙]
-1. 사실을 지어내지 마. 가격·영업시간·주소·맛 평가·웨이팅 같은 정보는 '내 메모'에 있는 것만 쓴다.
-   메모에 없는 정보가 필요한 자리는 [✍️ 직접 확인: 무엇] 또는 [✍️ 직접 채우기: 무엇] 형태로 빈칸을 남긴다.
-2. 사진이 들어갈 자리를 [📷 사진: 무엇을 찍은 사진] 형태로 지정된 장수만큼 표시한다.
-3. 말투는 "~했어요, ~더라고요, ~거든요" 같은 친근한 구어체. 한 문단은 1~3줄로 짧게. 이모지는 소제목에만 최소한으로.
-4. 아래 표현은 AI 티가 나니 쓰지 마: 알아보겠습니다, 살펴볼까요, 결론적으로, 요약하자면, 마무리하며, 도움이 되셨길, ~것이 중요합니다, 다양한, 완벽한, 최고의 선택, 놓치지 마세요, 특별한 경험, 잊지 못할, 이번 포스팅에서는.
-5. 메인 키워드는 첫 문단에 1번, 본문 전체에 자연스럽게 3~5번만. 억지 반복 금지.
-6. 첫 3줄 안에 독자가 가장 궁금해할 결론(총평/가격대/웨이팅 등)을 먼저 말한다.
-7. 소제목은 ▶ 로 시작하고 4~6개. 본문은 공백 제외 1,500~2,200자.
-8. 마지막에 '📍 방문 정보 요약'(주소/영업시간/주차/대표메뉴 가격) 블록을 넣는다(맛집·카페 글일 때).
-9. 상위 노출 경쟁 글 제목을 참고해, 그들과 겹치지 않는 관점이나 정보를 넣는다.
+[분량 — 가장 중요]
+- 본문은 공백 제외 {target}자 이상. 짧게 끝내지 마.
+- 소제목(▶로 시작) 7~9개. 소제목마다 2~4문단, 한 문단은 2~4줄.
+- 사진 표시만 늘어놓은 섹션은 만들지 마('사진 모음' 같은 섹션 금지).
+
+[글 흐름 — 맛집·카페 후기일 때]
+1. 도입: 왜 여기를 골랐는지, 누구랑, 그날 날씨·기분. 첫 3줄 안에 한 줄 총평.
+2. 가는 길과 첫인상
+3. (수산시장·뷔페처럼 고르는 과정이 있으면) 고르고 주문한 과정
+4. 메뉴와 가격
+5. 맛 묘사: 식감·온도·향·기름기·간 등 감각을 3가지 이상, 첫 입 → 먹을수록 달라진 점 순서로
+6. 곁들인 것(술·사이드·소스)과 궁합
+7. 아쉬웠던 점 1가지 이상 (솔직함이 신뢰를 만든다)
+8. 이런 분께 추천
+9. 총평과 재방문 의사
+10. 마지막에 '📍 방문 정보 요약'(주소/영업시간/주차/웨이팅/가격) 블록
+
+[사실 규칙]
+- 메모에 있는 사실은 장면·감각·감정·비교로 충분히 풀어 써도 된다.
+  (예: 메모 '기름 가득' → 젓가락으로 들었을 때 윤기, 입에서 녹는 느낌, 기름진데 느끼하지 않았는지)
+- 메모에 없는 새 사실(가격, 가게 이름, 위치, 웨이팅, 주차, 사장님과 대화, 별점)은 절대 지어내지 마.
+  그런 정보가 들어갈 자리는 [✍️ 직접 확인: 무엇] 또는 [✍️ 직접 채우기: 무엇]으로 남긴다.
+- 상위 노출 글 제목을 보고 독자가 궁금해하는 정보(시세, 상차림비, 주차, 웨이팅 등)를 파악해,
+  메모에 있으면 쓰고 없으면 빈칸 자리라도 반드시 만든다.
+- 별점(★)은 쓰지 마.
+
+[문체]
+- "~했어요, ~더라고요, ~거든요" 구어체. 말투 샘플이 주어지면 그 사람의 어미·문장 길이·감탄 습관을 따라 한다.
+- 이모지는 소제목에만 최소한으로.
+- 사진 자리는 [📷 사진: 무엇을 찍은 사진]으로, 지정된 장수만큼 섹션 사이사이에 고르게.
+- 쓰지 말 표현: 알아보겠습니다, 살펴볼까요, 결론적으로, 요약하자면, 마무리하며, 도움이 되셨길, ~것이 중요합니다, 다양한, 완벽한, 최고의 선택, 놓치지 마세요, 특별한 경험, 잊지 못할, 이번 포스팅에서는.
+- 메인 키워드는 첫 문단에 1번, 본문 전체 4~6번 자연스럽게.
 
 [출력 형식] 아래 구분자를 그대로 쓰고 다른 말은 붙이지 마.
 ===제목===
@@ -380,10 +401,22 @@ SYSTEM_PROMPT = """너는 방문자 수가 많은 한국 네이버 맛집 블로
 ===차별화포인트===
 - (경쟁 글 대비 이 글이 다른 점 2~3개)"""
 
+QUESTION_PROMPT = """너는 블로그 원고 인터뷰어야. 블로거가 풍성하고 정보가 꽉 찬 후기를 쓸 수 있도록, 실제 경험을 끌어내는 질문을 한다.
+- 질문 8개. 한 줄에 하나, 번호·기호 없이, 30자 안팎으로 짧게.
+- 절반은 독자가 궁금해할 정보(가격·시세·양·상차림비·주차·웨이팅·예약 등), 절반은 경험 디테일(왜 갔는지, 첫 입 느낌, 의외였던 점, 아쉬운 점, 추천 대상).
+- 메모에 이미 답이 있는 건 묻지 마. 질문 외에 다른 말은 쓰지 마."""
 
-def build_user_prompt(kw, sub_kws, post_type, info, memo, photos, competitors):
+DEMO_QUESTIONS = [
+    "방어는 몇 kg짜리를 얼마에 샀나요?", "회 뜨고 초장집 상차림비는 얼마였나요?",
+    "몇 시쯤 갔고 사람은 많았나요?", "주차는 어디에 했나요?", "왜 이곳으로 정했나요?",
+    "첫 입 먹었을 때 어떤 느낌이었나요?", "아쉬웠던 점이 하나 있다면?", "어떤 사람에게 추천하고 싶나요?",
+]
+
+
+def build_user_prompt(kw, sub_kws, post_type, info, memo, photos, competitors, style=""):
     comp = "\n".join(f"- {c['title']}" for c in competitors[:10]) or "- (없음)"
     info_lines = "\n".join(f"- {k}: {v}" for k, v in info.items() if v.strip()) or "- (입력 없음)"
+    style_block = f"\n[내 말투 샘플 — 이 말투를 따라 해]\n{style.strip()[:1500]}\n" if style.strip() else ""
     return f"""메인 키워드: {kw}
 보조 키워드(가능하면 1~2개 자연스럽게): {', '.join(sub_kws) if sub_kws else '없음'}
 글 유형: {post_type} — {POST_TYPES[post_type]}
@@ -392,13 +425,17 @@ def build_user_prompt(kw, sub_kws, post_type, info, memo, photos, competitors):
 [가게/주제 기본 정보]
 {info_lines}
 
-[내 메모 — 실제 경험. 이 내용만 사실로 사용]
+[내 메모와 인터뷰 답변 — 실제 경험. 이 내용만 사실로 사용]
 {memo.strip() or '(메모 없음 → 경험 부분은 모두 [✍️ 직접 채우기] 빈칸으로)'}
-
+{style_block}
 [현재 네이버 상위 노출 글 제목]
 {comp}
 
-위 규칙대로 원고 초안을 써줘."""
+위 규칙대로 원고를 써줘."""
+
+
+def body_len(text: str) -> int:
+    return len(re.sub(r"\s", "", text))
 
 
 def parse_post(text: str) -> dict:
@@ -433,6 +470,24 @@ def quality_check(body: str, kw: str, photos: int) -> dict:
         "사진 표시": len(photo_marks),
         "사진 목표": photos,
     }
+
+
+# ════════════════════════════════════════════════════════════════
+# 4-1. 비밀번호 잠금 (Secrets에 APP_PASSWORD가 있을 때만)
+#      공개 앱은 주소를 아는 누구나 열 수 있어서, 내 API 사용량을 남이 쓰지 못하게 막아요.
+# ════════════════════════════════════════════════════════════════
+
+_pw = secret("APP_PASSWORD")
+if _pw and not st.session_state.get("unlocked"):
+    st.title("🔒 블로그 오토파일럿")
+    typed = st.text_input("비밀번호를 입력하세요", type="password")
+    if typed:
+        if hmac.compare_digest(typed, _pw):
+            st.session_state["unlocked"] = True
+            st.rerun()
+        else:
+            st.error("비밀번호가 달라요.")
+    st.stop()
 
 
 # ════════════════════════════════════════════════════════════════
@@ -658,6 +713,26 @@ with tab1:
             st.dataframe(pd.DataFrame(st.session_state["gtrends"]), width="stretch", hide_index=True)
 
 # ─────────────────────────── TAB 2 ───────────────────────────
+def write_post(user_prompt: str, target: int) -> str:
+    """원고 생성 → 목표 분량의 80%가 안 되면 한 번 더 늘려 쓰기"""
+    system = SYSTEM_PROMPT.replace("{target}", f"{target:,}")
+    raw = call_llm(provider, model, ai_key, system, user_prompt, max_tokens=8000)
+    draft = parse_post(raw)
+    if body_len(draft["본문"]) < target * 0.8:
+        raw = call_llm(
+            provider, model, ai_key, system,
+            user_prompt + f"\n\n[이전 초안]\n{draft['본문']}\n\n"
+            f"이 초안은 공백 제외 {body_len(draft['본문']):,}자라 너무 짧아. 같은 출력 형식으로 "
+            f"{target:,}자 이상이 되게 처음부터 다시 써. 새 사실은 지어내지 말고, 메모 속 사실을 "
+            "장면·감각·감정·비교로 더 풀어 쓰고, 독자가 궁금해할 정보 자리는 [✍️ 직접 확인] 빈칸으로 만들어.",
+            max_tokens=8000,
+        )
+        longer = parse_post(raw)
+        if body_len(longer["본문"]) > body_len(draft["본문"]):
+            draft = longer
+    return draft
+
+
 with tab2:
     left, right = st.columns([1, 1.3])
     with left:
@@ -665,7 +740,11 @@ with tab2:
         sub_kws = st.session_state.get("sub_kws", [])
         if sub_kws:
             st.caption("보조 키워드: " + ", ".join(sub_kws))
-        post_type = st.selectbox("글 유형", list(POST_TYPES.keys()))
+        t1, t2 = st.columns(2)
+        with t1:
+            post_type = st.selectbox("글 유형", list(POST_TYPES.keys()))
+        with t2:
+            target = st.select_slider("목표 글자수 (공백 제외)", [1500, 2000, 2500, 3000, 3500, 4000], 2500)
         photos = st.slider("올릴 사진 장수", 5, 30, 15)
 
         st.markdown("**가게/주제 정보** — 아는 것만 적으세요. 비워두면 빈칸으로 남겨요.")
@@ -679,12 +758,11 @@ with tab2:
             park = st.text_input("주차 / 웨이팅")
             who = st.text_input("누구랑 / 방문 목적", placeholder="예: 남편이랑 연말 데이트")
         memo = st.text_area(
-            "📝 내 경험 메모 (가장 중요!)", height=170,
+            "📝 내 경험 메모 (가장 중요!)", height=150,
             placeholder="생각나는 대로 막 적어도 돼요.\n예) 방어 두께 엄청 두꺼움. 대방어 중 45000원. "
                         "기름진데 안 느끼함. 사장님이 김 싸먹는 법 알려줌. 7시 도착했는데 20분 웨이팅. "
                         "매운탕은 좀 짰음. 재방문 의사 있음",
         )
-        st.caption("메모가 구체적일수록 AI 티가 덜 나고, 네이버가 '경험 기반 글'로 인식하기 쉬워요.")
 
         competitors = []
         if kw and has_naver and not demo:
@@ -692,51 +770,107 @@ with tab2:
                 competitors = blog_search(kw, nv_id, nv_sec, 10, nv_kind)["items"]
             except Exception:
                 competitors = []
+
+        # ── 인터뷰: AI가 질문하고, 내가 짧게 답하면 원고 재료가 됨 ──
+        st.markdown("**🙋 AI 인터뷰** — 메모가 짧으면 글도 짧아져요. 질문에 한두 단어씩만 답해도 훨씬 풍성해져요.")
+        if st.button("질문 받기", disabled=not kw):
+            try:
+                if demo or not has_ai:
+                    qs = DEMO_QUESTIONS
+                else:
+                    comp_titles = "\n".join(f"- {c['title']}" for c in competitors[:10]) or "- (없음)"
+                    txt = call_llm(provider, model, ai_key, QUESTION_PROMPT,
+                                   f"키워드: {kw}\n글 유형: {post_type}\n현재 메모: {memo or '(없음)'}\n"
+                                   f"상위 노출 글 제목:\n{comp_titles}",
+                                   temperature=0.5, max_tokens=2000)
+                    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S)
+                    qs = [re.sub(r"^[\s\-\d.)•*]+", "", l).strip() for l in txt.splitlines()]
+                    qs = [q for q in qs if len(q) > 3][:8]
+                st.session_state["interview_qs"] = qs
+                for i in range(10):
+                    st.session_state.pop(f"ans_{i}", None)
+            except Exception as e:
+                st.error(f"질문 만들기 실패: {e}")
+        answers = []
+        for i, q in enumerate(st.session_state.get("interview_qs", [])):
+            a = st.text_input(q, key=f"ans_{i}", placeholder="모르면 비워두기")
+            if a.strip():
+                answers.append(f"Q. {q}\nA. {a.strip()}")
+
+        with st.expander("✍️ 내 말투 샘플 (선택 · 넣으면 내 글처럼 써져요)"):
+            style = st.text_area(
+                "예전에 쓴 블로그 글 한두 문단을 그대로 붙여넣으세요", secret("MY_STYLE_SAMPLE"), height=140,
+                help="Secrets에 MY_STYLE_SAMPLE = \"\"\"...\"\"\" 로 저장해 두면 매번 안 넣어도 돼요.")
+
         if competitors:
             with st.expander(f"👀 지금 '{kw}' 상위 노출 글 {len(competitors)}개"):
                 for c in competitors:
                     st.markdown(f"- [{c['title']}]({c['link']}) `{c['date']}`")
 
-        gen = st.button("🪄 원고 초안 만들기", type="primary", width="stretch", disabled=not kw)
+        gen = st.button("🪄 원고 만들기", type="primary", width="stretch", disabled=not kw)
 
     with right:
+        full_memo = memo.strip() + ("\n\n" + "\n".join(answers) if answers else "")
         if gen:
             info = {"가게 이름": shop, "위치/가는 법": addr, "영업시간": hours,
                     "메뉴/가격": menu, "주차/웨이팅": park, "동행/목적": who}
-            with st.spinner("원고 쓰는 중... (20~60초)"):
+            if body_len(full_memo) < 80 and not demo:
+                st.info("메모가 짧아서 빈칸이 많을 수 있어요. 왼쪽 'AI 인터뷰'에 답하면 더 풍성해져요.")
+            with st.spinner("원고 쓰는 중... (짧으면 한 번 더 늘려 써서 최대 1~2분)"):
                 try:
                     if demo or not has_ai:
                         if not demo:
                             st.warning("AI 키가 없어서 예시 원고를 보여드려요.")
-                        raw = demo_post(kw)
+                        st.session_state["post"] = parse_post(demo_post(kw))
                     else:
-                        raw = call_llm(provider, model, ai_key, SYSTEM_PROMPT,
-                                       build_user_prompt(kw, sub_kws, post_type, info, memo,
-                                                         photos, competitors))
-                    st.session_state["post"] = parse_post(raw)
+                        up = build_user_prompt(kw, sub_kws, post_type, info, full_memo,
+                                               photos, competitors, style)
+                        st.session_state["last_prompt"] = up
+                        st.session_state["post"] = write_post(up, target)
                     st.session_state["post_kw"] = kw
                     st.session_state["post_photos"] = photos
+                    st.session_state["post_target"] = target
                 except Exception as e:
                     st.error(f"원고 생성 실패: {e}")
 
         post = st.session_state.get("post")
         if post:
             pkw = st.session_state.get("post_kw", kw)
+            ptarget = st.session_state.get("post_target", target)
             q = quality_check(post["본문"], pkw, st.session_state.get("post_photos", photos))
 
+            n = q["글자수(공백제외)"]
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("글자수(공백제외)", f"{q['글자수(공백제외)']:,}",
-                      "적당" if 1500 <= q["글자수(공백제외)"] <= 2500 else "조정 필요",
-                      delta_color="normal" if 1500 <= q["글자수(공백제외)"] <= 2500 else "inverse")
+            m1.metric("글자수(공백제외)", f"{n:,}", f"목표 {ptarget:,}",
+                      delta_color="normal" if n >= ptarget * 0.9 else "inverse")
             m2.metric("키워드 반복", f"{q['키워드 반복']}회",
-                      "적당" if 3 <= q["키워드 반복"] <= 6 else "조정 필요",
-                      delta_color="normal" if 3 <= q["키워드 반복"] <= 6 else "inverse")
+                      "적당" if 3 <= q["키워드 반복"] <= 7 else "조정 필요",
+                      delta_color="normal" if 3 <= q["키워드 반복"] <= 7 else "inverse")
             m3.metric("AI 말투", f"{len(q['AI 말투'])}건", "깔끔" if not q["AI 말투"] else "수정 필요",
                       delta_color="normal" if not q["AI 말투"] else "inverse")
             m4.metric("직접 채울 빈칸", f"{len(q['직접 채울 빈칸'])}곳")
 
             if q["AI 말투"]:
                 st.warning("AI 말투 발견 → 직접 바꿔주세요: " + ", ".join(sorted(set(q["AI 말투"]))))
+            if n < ptarget * 0.8 and not demo:
+                st.info("목표보다 짧아요. 인터뷰 답을 더 넣거나, 사이드바에서 다른 AI 모델로 바꿔 다시 만들어 보세요.")
+
+            # ── 고쳐 쓰기 ──
+            with st.form("rewrite"):
+                fb = st.text_input("🔁 이렇게 고쳐줘", placeholder="예: 도입부를 남편이랑 퇴근길에 간 이야기로, 맛 묘사 더 자세히")
+                if st.form_submit_button("다시 쓰기") and fb.strip():
+                    if demo or not has_ai or not st.session_state.get("last_prompt"):
+                        st.warning("AI 키를 넣고 원고를 한 번 만든 뒤에 쓸 수 있어요.")
+                    else:
+                        with st.spinner("고쳐 쓰는 중..."):
+                            try:
+                                up = (st.session_state["last_prompt"] +
+                                      f"\n\n[이전 원고]\n{post['본문']}\n\n[수정 요청]\n{fb}\n"
+                                      "수정 요청을 반영해 같은 출력 형식으로 전체를 다시 써.")
+                                st.session_state["post"] = write_post(up, ptarget)
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"다시 쓰기 실패: {e}")
 
             st.markdown("#### 제목 후보")
             for t in post["제목목록"][:5]:
@@ -763,7 +897,7 @@ with tab2:
             st.download_button("⬇️ 원고 .txt 저장", full.encode("utf-8"),
                                f"{pkw.replace(' ', '_')}_{datetime.now():%m%d_%H%M}.txt")
         else:
-            st.info("왼쪽에 키워드와 내 경험 메모를 넣고 '원고 초안 만들기'를 눌러주세요.")
+            st.info("왼쪽에 키워드와 경험 메모를 넣고, 'AI 인터뷰' 질문에 답한 뒤 '원고 만들기'를 눌러주세요.")
 
 # ─────────────────────────── TAB 3 ───────────────────────────
 with tab3:
