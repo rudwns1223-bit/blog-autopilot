@@ -30,12 +30,9 @@ st.set_page_config(page_title="블로그 오토파일럿", page_icon="📝", lay
 # 0. 설정값 · 시즌 시드
 # ════════════════════════════════════════════════════════════════
 
-GROQ_MODELS = [
-    "openai/gpt-oss-120b",
-    "llama-3.3-70b-versatile",
-    "qwen/qwen3.8-27b",
-    "openai/gpt-oss-20b",
-]
+GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"]
+GEMINI_FALLBACK = "gemini-3.5-flash-lite"
+GROQ_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
 CLAUDE_MODELS = ["claude-sonnet-5-5", "claude-haiku-5-5"]
 
 # 월별 맛집·카페 시즌 시드 (지역명을 넣으면 '지역+시드'로 조합됩니다)
@@ -65,6 +62,8 @@ AI_TONE_PATTERNS = [
     "마무리하며", "도움이 되셨길", "도움이 되었으면", "것이 중요합니다", "다양한", "완벽한",
     "최고의 선택", "놓치지 마세요", "에 대해 이야기", "이번 포스팅에서는", "오늘은 .{1,20}에 대해",
     "만족스러운 경험", "잊지 못할", "특별한 경험", "강력 추천합니다",
+    "코끝을 강타", "입안이 리셋", "감탄했답니다", "준비돼 있답니다", "보상해 주었답니다",
+    "풍미가 폭발", "입안 가득 퍼지", "환상적인", "황홀한", "미각을 자극", "오감을 만족",
 ]
 
 
@@ -136,10 +135,12 @@ def searchad_related(hints: tuple, customer_id: str, access: str, secret_key: st
 NAVER_ENDPOINTS = {
     "hub": {"blog": "https://naverapihub.apigw.ntruss.com/search/v1/blog",
             "news": "https://naverapihub.apigw.ntruss.com/search/v1/news",
+            "local": "https://naverapihub.apigw.ntruss.com/search/v1/local",
             "trend": "https://naverapihub.apigw.ntruss.com/search-trend/v1/search",
             "id": "X-NCP-APIGW-API-KEY-ID", "secret": "X-NCP-APIGW-API-KEY"},
     "legacy": {"blog": "https://openapi.naver.com/v1/search/blog.json",
                "news": "https://openapi.naver.com/v1/search/news.json",
+               "local": "https://openapi.naver.com/v1/search/local.json",
                "trend": "https://openapi.naver.com/v1/datalab/search",
                "id": "X-Naver-Client-Id", "secret": "X-Naver-Client-Secret"},
 }
@@ -164,8 +165,8 @@ def blog_search(query: str, cid: str, csec: str, display: int = 10, kind: str = 
     clean = lambda s: html.unescape(re.sub(r"<[^>]+>", "", s or ""))
     return {
         "total": j.get("total", 0),
-        "items": [{"title": clean(it.get("title")), "link": it.get("link"),
-                   "date": it.get("postdate", "")} for it in j.get("items", [])],
+        "items": [{"title": clean(it.get("title")), "desc": clean(it.get("description")),
+                   "link": it.get("link"), "date": it.get("postdate", "")} for it in j.get("items", [])],
     }
 
 
@@ -192,6 +193,18 @@ def naver_sources(query: str, cid: str, csec: str, kind: str = "hub") -> list:
                         "요약": clean(it.get("description")), "날짜": d,
                         "링크": it.get("originallink") or it.get("link", "")})
     return out
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def naver_local(query: str, cid: str, csec: str, kind: str = "hub") -> list:
+    """네이버 지역 검색: 가게 이름 → 주소·카테고리 후보 (최대 5개). 전화번호는 API가 주지 않아요."""
+    clean = lambda s: html.unescape(re.sub(r"<[^>]+>", "", s or "")).strip()
+    r = requests.get(NAVER_ENDPOINTS[kind]["local"], params={"query": query, "display": 5},
+                     headers=naver_headers(kind, cid, csec), timeout=10)
+    r.raise_for_status()
+    return [{"이름": clean(it.get("title")), "카테고리": it.get("category", ""),
+             "도로명주소": it.get("roadAddress", ""), "지번주소": it.get("address", ""),
+             "전화": it.get("telephone", ""), "링크": it.get("link", "")} for it in r.json().get("items", [])]
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -242,8 +255,75 @@ def google_trends_kr() -> list:
     return out
 
 
+# 마지막 AI 호출 정보 (실제 쓴 모델, Google 검색 출처 등) — 화면 안내용
+LLM_META = {}
+
+
+def _post_with_retry(do_request, label: str, retries: int = 2):
+    """무료 한도(429)에 걸리면 4초 쉬고 최대 2번 더 시도"""
+    for attempt in range(retries + 1):
+        r = do_request()
+        if r.status_code != 429 or attempt == retries:
+            return r
+        st.toast(f"⏳ {label} 무료 한도에 걸렸어요. 4초 뒤 다시 시도할게요 ({attempt + 1}/{retries})")
+        time.sleep(4)
+    return r
+
+
+def _gemini_once(model, api_key, system, user, temperature, max_tokens, images, search):
+    parts = [{"text": user}]
+    for name, b64 in images or []:
+        parts.append({"text": f"[사진 파일명: {name}]"})
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+    body = {
+        "systemInstruction": {"parts": [{"text": system}]},
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
+    }
+    if search:
+        body["tools"] = [{"google_search": {}}]
+    return _post_with_retry(lambda: requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+        json=body, timeout=180), f"Gemini({model})", retries=0 if search else 2)
+
+
+def _gemini(model, api_key, system, user, temperature, max_tokens, images, search, fallback):
+    tries = [(model, search)]
+    if search:
+        tries.append((model, False))            # Google 검색 한도가 막히면 검색 없이
+    if fallback and model != GEMINI_FALLBACK:
+        tries.append((GEMINI_FALLBACK, False))  # 그래도 막히면 가벼운 모델로
+    r = None
+    for m, srch in tries:
+        r = _gemini_once(m, api_key, system, user, temperature, max_tokens, images, srch)
+        if r.status_code == 429:
+            continue
+        break
+    if r.status_code >= 400:
+        raise RuntimeError(f"Gemini 오류 {r.status_code}: {r.text[:300]}")
+    j = r.json()
+    cands = j.get("candidates") or []
+    if not cands:
+        raise RuntimeError(f"Gemini가 답을 주지 않았어요: {json.dumps(j.get('promptFeedback', {}), ensure_ascii=False)[:200]}")
+    cand = cands[0]
+    text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []) if not p.get("thought"))
+    chunks = cand.get("groundingMetadata", {}).get("groundingChunks", []) or []
+    LLM_META.update({
+        "model": m, "search_requested": search, "search_used": srch,
+        "sources": [{"title": c["web"].get("title", ""), "uri": c["web"].get("uri", "")}
+                    for c in chunks if "web" in c],
+    })
+    return text
+
+
 def call_llm(provider: str, model: str, api_key: str, system: str, user: str,
-             temperature: float = 0.8, max_tokens: int = 6000) -> str:
+             temperature: float = 0.5, max_tokens: int = 6000, images: list = None,
+             search: bool = False, fallback: bool = True) -> str:
+    LLM_META.clear()
+    LLM_META.update({"model": model, "search_requested": search, "search_used": False, "sources": []})
+    if provider == "Gemini":
+        return _gemini(model, api_key, system, user, temperature, max_tokens, images, search, fallback)
     if provider == "Groq":
         body = {
             "model": model, "temperature": temperature, "max_completion_tokens": max_tokens,
@@ -252,26 +332,45 @@ def call_llm(provider: str, model: str, api_key: str, system: str, user: str,
         }
         if model.startswith("openai/gpt-oss"):
             body["reasoning_effort"] = "medium"
-        r = requests.post(
+        r = _post_with_retry(lambda: requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json=body, timeout=120,
-        )
+            json=body, timeout=120), "Groq")
         if r.status_code >= 400:
             raise RuntimeError(f"Groq 오류 {r.status_code}: {r.text[:300]}")
         return r.json()["choices"][0]["message"]["content"] or ""
     # Claude
-    r = requests.post(
+    content = [{"type": "text", "text": user}]
+    for name, b64 in images or []:
+        content += [{"type": "text", "text": f"[사진 파일명: {name}]"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}}]
+    r = _post_with_retry(lambda: requests.post(
         "https://api.anthropic.com/v1/messages",
         headers={"x-api-key": api_key, "anthropic-version": "2023-06-01",
                  "content-type": "application/json"},
         json={"model": model, "max_tokens": max_tokens, "temperature": temperature,
-              "system": system, "messages": [{"role": "user", "content": user}]},
-        timeout=120,
-    )
+              "system": system, "messages": [{"role": "user", "content": content}]},
+        timeout=120), "Claude")
     if r.status_code >= 400:
         raise RuntimeError(f"Claude 오류 {r.status_code}: {r.text[:300]}")
     return "".join(b.get("text", "") for b in r.json().get("content", []))
+
+
+def prepare_images(files) -> list:
+    """업로드 사진 → 긴 변 1024px JPEG(base64)로 줄여 토큰 절약"""
+    from PIL import Image, ImageOps
+    import io
+    out = []
+    for f in files or []:
+        try:
+            im = ImageOps.exif_transpose(Image.open(f)).convert("RGB")
+            im.thumbnail((1024, 1024))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=80)
+            out.append((f.name, base64.b64encode(buf.getvalue()).decode()))
+        except Exception:
+            continue
+    return out
 
 
 # ════════════════════════════════════════════════════════════════
@@ -373,61 +472,46 @@ def demo_post(kw: str) -> str:
 # ════════════════════════════════════════════════════════════════
 
 POST_TYPES = {
-    "맛집 방문 후기": "직접 방문한 식당 후기. 위치→분위기→메뉴·가격→맛 평가→팁→방문정보 요약 흐름.",
-    "수산시장·시장 방문 후기": ("수산시장·전통시장 후기. 시장 입구·분위기 → 가게 고르고 흥정한 과정 → kg당 시세와 실제 낸 금액 → "
-                          "회 뜨는 비용 → 초장집 이동·상차림비(1인 기준) → 맛 묘사 → 시장 이용 팁(시간대·주차·결제) → 방문 정보. "
-                          "'가게 외관/내부' 대신 '시장 입구', '고르기·흥정', '초장집 상차림' 같은 소제목."),
-    "카페 방문 후기": "직접 방문한 카페 후기. 분위기·좌석·콘센트·디저트·음료·사진 스팟 중심.",
-    "지역 맛집 모음(리스트형)": "한 지역의 여러 가게를 3~5곳 소개하는 리스트형. 가게마다 한 줄 요약+추천 메뉴+가격대.",
-    "시즌 정보 정리형": "제철 음식·시즌 이벤트 정보 정리(예: 크리스마스 케이크 예약 정리). 표처럼 정리된 정보 + 내 의견.",
+    "맛집 방문 후기": "직접 방문한 식당 후기.",
+    "카페 방문 후기": "직접 방문한 카페 후기. 분위기·좌석·디저트·음료 위주.",
+    "수산시장·시장 방문 후기": ("수산시장·전통시장 후기. 메모에 있으면 고르기·흥정 → kg당 시세와 낸 금액 → 회 뜨는 비용 → "
+                          "초장집 상차림비 → 맛 → 시장 이용 팁 순서로. '가게 외관/내부' 같은 소제목은 쓰지 말 것."),
 }
 
-SYSTEM_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. 직접 다녀온 사람이 정성 들여 쓴 것처럼 읽히는, 길고 풍성한 후기 원고를 쓴다.
+REVIEW_TARGETS = {"짧게 1,000~1,400자": (1000, 1400), "기본 1,400~1,800자": (1400, 1800),
+                  "길게 1,800~2,300자": (1800, 2300)}
 
-[분량 — 가장 중요]
-- 본문은 공백 제외 {target}자 이상. 짧게 끝내지 마.
-- 소제목(▶로 시작) 7~9개. 소제목마다 2~4문단, 한 문단은 2~4줄.
-- 사진 표시만 늘어놓은 섹션은 만들지 마('사진 모음' 같은 섹션 금지).
+# ── A. 방문 후기 프롬프트: 내 메모·사진에 있는 재료만으로 담백하게 ──
+REVIEW_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. 직접 다녀온 곳을 내 말투로 담백하고 솔직하게 기록한다.
 
-[글 흐름 — 글 유형 설명에 흐름이 있으면 그것을 우선. 없으면 아래 순서]
-1. 도입: 왜 여기를 골랐는지, 누구랑, 그날 날씨·기분. 첫 3줄 안에 한 줄 총평.
-2. 가는 길과 첫인상
-3. (수산시장·뷔페처럼 고르는 과정이 있으면) 고르고 주문한 과정
-4. 메뉴와 가격
-5. 맛 묘사: 식감·온도·향·기름기·간 등 감각을 3가지 이상, 첫 입 → 먹을수록 달라진 점 순서로
-6. 곁들인 것(술·사이드·소스)과 궁합
-7. 아쉬웠던 점 1가지 이상 (솔직함이 신뢰를 만든다)
-8. 이런 분께 추천
-9. 총평과 재방문 의사
-10. '📍 방문 정보'(주소/연락처/영업시간/주차/웨이팅) 블록 — 위치는 말투 가이드를 따르고, 가이드가 없으면 맨 마지막
+[분량과 구성]
+- 본문은 공백 제외 {lo}~{hi}자. 재료가 적으면 짧아도 괜찮다. 분량을 채우려고 늘어놓지 마.
+- 소제목(▶로 시작)은 4~6개. 정해진 목차는 없다. 메모·사진에 있는 재료를 보고 자연스러운 흐름으로 묶는다.
+- 첫 2~3줄에 오늘 소개할 곳과 한 줄 느낌.
 
-[사실 규칙]
-- 메모에 있는 사실은 장면·감각·감정·비교로 충분히 풀어 써도 된다.
-  (예: 메모 '기름 가득' → 젓가락으로 들었을 때 윤기, 입에서 녹는 느낌, 기름진데 느끼하지 않았는지)
-- 메모에 없는 새 사실(가격, 가게 이름, 위치, 웨이팅, 주차, 사장님과 대화, 별점)은 절대 지어내지 마.
-  그런 정보가 들어갈 자리는 [✍️ 직접 확인: 무엇] 또는 [✍️ 직접 채우기: 무엇]으로 남긴다.
-- 상위 노출 글 제목을 보고 독자가 궁금해하는 정보(시세, 상차림비, 주차, 웨이팅 등)를 파악해,
-  메모에 있으면 쓰고 없으면 빈칸 자리라도 반드시 만든다.
-- 별점(★)은 쓰지 마.
-- 앞뒤가 모순되면 안 된다 (예: 앞에서 '대기줄'이라 해놓고 뒤에서 '웨이팅 없음').
-- 동행인 호칭은 메모·가게 정보에 쓴 표현 그대로 (남편, 친구 등). 없으면 '일행'.
+[사실 규칙 — 가장 중요]
+- 쓸 수 있는 사실은 [가게 정보], [메모와 인터뷰 답변], 첨부 사진에 실제로 보이는 것뿐이다.
+- 그 밖의 사실은 절대 지어내지 마: 인테리어, 조명, 분위기 묘사, 사장님·직원 응대, 서비스, 웨이팅, 주차, 가격, 술·메뉴, 동행인.
+- 모르는 내용은 문장 자체를 쓰지 않는다. 독자에게 꼭 필요한 정보(가격, 주소, 영업시간 등)만 [✍️ 확인 필요: 무엇]으로 남기고, 그 외에는 빈칸을 만들지 마.
+- [상위 노출 글]이 공통으로 다루는 정보(시세, 상차림비, 주차 정산, 웨이팅 시간대 등)를 확인해서, 메모에 있으면 빠짐없이 넣고 없으면 그중 꼭 필요한 1~3개만 [✍️ 확인 필요]로 둔다.
+- 앞뒤가 모순되면 안 된다. 동행인 호칭은 메모에 쓴 그대로, 없으면 쓰지 마.
 
-[전문성 한 스푼 — 자연스럽게]
-- 메뉴·재료에 대한 널리 알려진 상식 1~2개를 대화하듯 녹인다 (예: 방어는 겨울이 제철, 큰 방어일수록 기름이 많다). 확실하지 않으면 쓰지 마.
-- '방문 꿀팁' 3개를 메모 내용으로 정리한다 (메모에 없으면 [✍️ 직접 채우기: 꿀팁]).
-- 가격을 쓸 때는 방문 시점을 함께 적는다 (예: 12월 방문 기준).
+[사진]
+- 사진이 첨부되면: 메뉴판 사진은 메뉴명과 가격을 정확히 읽어 쓰고, 음식·매장 사진은 실제로 보이는 요소만 묘사한다.
+- 각 사진이 들어갈 자리에 [📷 사진: 파일명 - 한 줄 설명]을 넣는다. 파일명은 주어진 실제 파일명을 그대로. 사진마다 한 번씩, 내용 흐름에 맞는 순서로.
+- 사진 내용을 볼 수 없고 파일명만 주어지면, 파일명 순서대로 자리만 배치하고 설명은 메모에 있는 내용으로만 쓴다.
+- 사진이 없으면 [📷 사진: 무엇을 찍은 사진] 자리를 지정된 장수만큼.
 
 [문체]
-- "~했어요, ~더라고요, ~거든요" 구어체.
-- [말투 가이드]와 [말투 샘플]이 주어지면 이 [문체] 항목보다 그쪽을 우선해서, 그 사람이 직접 쓴 것처럼 어미·줄바꿈·감탄 습관·구성을 그대로 따라 한다.
-- 이모지는 소제목에만 최소한으로.
-- 사진 자리는 [📷 사진: 무엇을 찍은 사진]으로, 지정된 장수만큼 섹션 사이사이에 고르게.
-- 쓰지 말 표현: 알아보겠습니다, 살펴볼까요, 결론적으로, 요약하자면, 마무리하며, 도움이 되셨길, ~것이 중요합니다, 다양한, 완벽한, 최고의 선택, 놓치지 마세요, 특별한 경험, 잊지 못할, 이번 포스팅에서는.
-- 메인 키워드는 첫 문단에 1번, 본문 전체 4~6번 자연스럽게.
+- 모바일로 읽기 좋게 의미 단위로 1~2문장마다 문단을 나눈다. 한 문장 안에서 억지로 줄을 끊지 마.
+- [말투 가이드]가 있으면 그 사람의 어미·위트·구성을 따른다.
+- '~답니다'는 글 전체에서 2번까지만.
+- 번역투와 AI 미사여구 금지: 코끝을 강타, 입안이 리셋, 감탄했답니다, 준비돼 있답니다, 보상해 주었답니다, 풍미가 폭발, 입안 가득 퍼지는, 환상적인, 황홀한, 미각을 자극, 오감을 만족, 알아보겠습니다, 살펴볼까요, 결론적으로, 요약하자면, 마무리하며, 도움이 되셨길, ~것이 중요합니다, 완벽한, 최고의 선택, 놓치지 마세요, 특별한 경험, 잊지 못할, 이번 포스팅에서는.
+- 별점(★) 쓰지 마. 메인 키워드는 첫 문단에 1번, 본문 전체 3~5번.
 
 [출력 형식] 아래 구분자를 그대로 쓰고 다른 말은 붙이지 마.
 ===제목===
-1. (메인 키워드를 앞쪽에 둔 25~35자 제목, 과장·낚시 금지. 반드시 5개 모두 쓴다)
+1. (메인 키워드를 앞쪽에 둔 25~35자 제목, 과장·낚시 금지. 반드시 5개)
 2.
 3.
 4.
@@ -435,9 +519,9 @@ SYSTEM_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야.
 ===본문===
 (본문)
 ===해시태그===
-(#으로 시작하는 해시태그, 말투 가이드의 개수를 따르고 없으면 10개, 한 줄)
+(#으로 시작하는 해시태그, 말투 가이드 개수를 따르고 없으면 8개, 한 줄)
 ===차별화포인트===
-- (경쟁 글 대비 이 글이 다른 점 2~3개)"""
+- (상위 노출 글 대비 이 글이 다른 점 2~3개)"""
 
 QUESTION_PROMPT = """너는 블로그 원고 인터뷰어야. 블로거가 풍성하고 정보가 꽉 찬 후기를 쓸 수 있도록, 실제 경험을 끌어내는 질문을 한다.
 - 질문 8개. 한 줄에 하나, 번호·기호 없이, 30자 안팎으로 짧게.
@@ -445,18 +529,18 @@ QUESTION_PROMPT = """너는 블로그 원고 인터뷰어야. 블로거가 풍�
 - 메모에 이미 답이 있는 건 묻지 마. 질문 외에 다른 말은 쓰지 마."""
 
 # ── 누리 블로그(noori_world) 말투: 실제 포스팅에서 뽑은 규칙 + 샘플 ──
-NOORI_STYLE_GUIDE = """- 줄바꿈: 모바일로 읽기 좋게 한 줄을 15~22자 안팎에서 끊고, 2~4줄마다 빈 줄을 넣는다.
-- 오프닝: "오늘은 ○○역에 위치한 / (특징 한 줄) / ○○ 맛집을 소개해 드릴게요!" 다음에 "바로 만나보러 가보시죠! Go Go!"처럼 경쾌하게 시작.
-- 가게 정보(가게명/주소/연락처/영업시간/브레이크 타임)는 오프닝 바로 다음에 블록으로 먼저 보여준다.
-- 소제목은 '가게 외관', '가게 내부', '메뉴판 및 주문 메뉴', '○○ & ○○ 조합'처럼 짧은 명사형. 소제목 바로 아래 사진 캡션 같은 한 줄 요약(예: '벌써부터 만석인 내부 분위기')을 둔다.
-- 어미: ~더라구요/~더라고요, ~답니다!, ~했어요!, ~해 주었어요-, ~거 있죠., ~맞아요. 문장 끝에 :) 나 !! 를 자주, 가끔 ㅎㅎㅎ, ㅋ.
-- 내 행동을 '~해 주었어요', '~해 주었답니다'처럼 귀엽게 말한다 (주문해 주었어요, 흡입해 주었답니다).
+NOORI_STYLE_GUIDE = """- 문단: 의미 단위로 1~2문장마다 문단을 나눈다 (모바일 가독성). 문장 중간에서 억지로 줄을 끊지 않는다.
+- 오프닝: "오늘은 ○○역에 위치한 (특징) ○○ 맛집을 소개해 드릴게요!" 다음에 "바로 만나보러 가보시죠! Go Go!"처럼 경쾌하게.
+- 가게 정보(가게명/주소/연락처/영업시간/브레이크 타임)는 오프닝 바로 다음에 블록으로 먼저 (방문 후기일 때).
+- 소제목은 '가게 외관', '메뉴판 및 주문 메뉴', '○○ & ○○ 조합'처럼 짧은 명사형 (수산시장은 '고르기·흥정', '초장집 상차림').
+- 어미: ~더라구요/~더라고요, ~했어요!, ~해 주었어요-, ~거 있죠. 문장 끝에 :) 나 !! 를 자주, 가끔 ㅎㅎㅎ, ㅋ. '~답니다'는 2번까지만.
+- 내 행동을 '~해 주었어요'처럼 귀엽게 말한다 (주문해 주었어요, 흡입해 주었어요).
 - 메뉴는 '메뉴명 : 13,900원' 형식으로 가격을 따로 한 줄에 적은 뒤 설명한다.
-- 튀김·반찬처럼 구성이 여러 개면 하나씩 짚으며 식감을 묘사한다 (겉바속촉, 아삭하니, 짭조름하면서도 바삭).
-- 말장난과 위트를 섞는다: '한 SWEET 해서', 'TOP-tier', '절친들이 다 모였어요-', '말해 뭐해', '안 비밀 ㅋ', '요게 요물이었어요'.
+- 구성이 여러 개면 하나씩 짚으며 식감을 묘사한다 (겉바속촉, 아삭하니, 짭조름하면서도 바삭).
+- 말장난과 위트를 가끔 섞는다: '한 SWEET 해서', 'TOP-tier', '절친들이 다 모였어요-', '말해 뭐해', '안 비밀 ㅋ', '요게 요물이었어요'.
 - 같은 구조를 반복하는 리듬 문장을 좋아한다 (돈가스 하면 역시 우스타소스 / 우스타소스는 역시 돈가스).
-- 마무리는 반복 리듬으로 확신 있게: "○○ 잘하는 집 맞아요. / ○○에도 진심인 집 맞아요. / 옳은 저녁을 먹은 것도 맞아요. // 다 맞는 곳입니다. ○○은."
-- 해시태그는 지역+맛집 조합 5~8개 (#노원맛집 #공릉맛집 #공릉역맛집 #공릉역텐동맛집)."""
+- 마무리는 반복 리듬으로 확신 있게: "○○ 잘하는 집 맞아요. / ○○에도 진심인 집 맞아요. // 다 맞는 곳입니다."
+- 해시태그는 지역+맛집 조합 5~8개."""
 
 NOORI_STYLE_SAMPLE = """오늘은 공릉역에 위치한
 빠삭하게 튀김 잘 튀겨내는
@@ -509,27 +593,33 @@ DEMO_QUESTIONS = [
 ]
 
 
-def build_user_prompt(kw, sub_kws, post_type, info, memo, photos, competitors, style="", guide=""):
-    comp = "\n".join(f"- {c['title']}" for c in competitors[:10]) or "- (없음)"
+def build_user_prompt(kw, sub_kws, post_type, info, memo, photos, competitors, style="", guide="",
+                      photo_names=None, can_see_photos=False):
+    comp = "\n".join(f"- {c['title']} — {c.get('desc', '')[:120]}" for c in competitors[:10]) or "- (없음)"
     info_lines = "\n".join(f"- {k}: {v}" for k, v in info.items() if v.strip()) or "- (입력 없음)"
     style_block = ""
     if guide.strip():
-        style_block += f"\n[말투 가이드 — 이 사람의 글쓰기 습관. 반드시 따라 해]\n{guide.strip()}\n"
+        style_block += f"\n[말투 가이드 — 이 사람의 글쓰기 습관]\n{guide.strip()}\n"
     if style.strip():
-        style_block += (f"\n[말투 샘플 — 이 사람이 실제로 쓴 글. 내용은 참고하지 말고 말투·줄바꿈만 따라 해]\n"
-                        f"{style.strip()[:1500]}\n")
+        style_block += (f"\n[말투 샘플 — 이 사람이 실제로 쓴 글. 내용은 참고하지 말고 어미·어휘·위트만 따라 해. "
+                        f"줄바꿈 모양은 따르지 마]\n{style.strip()[:1500]}\n")
+    if photo_names:
+        how = "첨부된 사진을 직접 보고" if can_see_photos else "사진 내용은 볼 수 없으니 파일명 순서대로"
+        photo_block = f"사진 {len(photo_names)}장 ({how} 배치): " + ", ".join(photo_names)
+    else:
+        photo_block = f"사진 장수: {photos}장 (첨부 없음)"
     return f"""메인 키워드: {kw}
 보조 키워드(가능하면 1~2개 자연스럽게): {', '.join(sub_kws) if sub_kws else '없음'}
 글 유형: {post_type} — {POST_TYPES[post_type]}
-사진 장수: {photos}장
+{photo_block}
 
-[가게/주제 기본 정보]
+[가게 정보]
 {info_lines}
 
-[내 메모와 인터뷰 답변 — 실제 경험. 이 내용만 사실로 사용]
-{memo.strip() or '(메모 없음 → 경험 부분은 모두 [✍️ 직접 채우기] 빈칸으로)'}
+[메모와 인터뷰 답변 — 실제 경험. 이 내용과 사진만 사실로 사용]
+{memo.strip() or '(메모 없음)'}
 {style_block}
-[현재 네이버 상위 노출 글 제목]
+[상위 노출 글 — 제목 — 요약]
 {comp}
 
 위 규칙대로 원고를 써줘."""
@@ -539,36 +629,42 @@ def body_len(text: str) -> int:
     return len(re.sub(r"\s", "", text))
 
 
+# ── B. 시즌·정보 정리형 프롬프트: 애드포스트 체류시간용 ──
 INFO_TYPES = {
-    "시세·가격 정리": "제철 음식·메뉴의 가격/시세 정리. 품목·크기별 가격 표, 가격이 달라지는 이유, 싸게 사는 팁, 고르는 법.",
-    "예약·이벤트 총정리": "시즌 한정 메뉴·케이크·이벤트 예약 정리. 브랜드/매장별 가격·예약 기간·방법 표, 예약 꿀팁, 주의점.",
-    "장소 BEST 리스트": "모임·데이트 장소 추천 리스트 3~7곳. 곳마다 한 줄 특징·추천 메뉴·가격대·좋은 상황, 비교 표, 고르는 기준.",
-    "제철·시즌 가이드": "제철 음식·시즌 먹거리 가이드. 언제가 제철인지, 고르는 법, 맛있게 먹는 법, 어디서 먹을지, 체크리스트.",
+    "시세·가격 정리": "제철 음식·메뉴의 가격/시세 정리. 품목·크기별 가격 비교, 가격이 달라지는 이유, 싸게 사는 팁, 고르는 법.",
+    "예약·이벤트 총정리": "시즌 한정 메뉴·케이크·이벤트 예약 정리. 브랜드/매장별 가격·예약 기간·방법 비교, 예약 팁, 주의점.",
+    "지역 맛집 모음": "한 지역의 맛집 3~7곳 모음. 곳마다 한 줄 특징·대표 메뉴·가격대·주차·좋은 상황.",
+    "장소 BEST 리스트": "모임·데이트 장소 추천 3~7곳. 곳마다 특징·추천 메뉴·가격대·좋은 상황, 고르는 기준.",
+    "제철·시즌 가이드": "제철 음식·시즌 먹거리 가이드. 언제가 제철인지, 고르는 법, 맛있게 먹는 법, 어디서 먹을지.",
 }
 
-INFO_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. 직접 발품 판 사람이 정리한 것처럼 믿음직하고 읽기 쉬운 '정보성 글'을 쓴다.
+INFO_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. 직접 발품 판 사람이 정리한 것처럼 믿음직하고 끝까지 읽히는 '정보 정리 글'을 쓴다.
 
-[목표] 검색한 사람이 이 글 하나로 궁금증을 끝내게 만든다. 본문은 공백 제외 {target}자 이상.
-
-[구성]
-1. 오프닝 2~4줄: 왜 이 정리를 했는지 (내 경험 한 줄이 있으면 여기에)
-2. '📌 한눈에 요약' — 결론 3~5줄 (가격대, 기간, 핵심 팁). 기준일 표시.
-3. 본론 소제목(▶로 시작) 5~7개. 표를 1~3개 넣는다. 표는 마크다운 형식(| 항목 | 내용 |)으로.
-4. '고르는 법/체크리스트/주의할 점' 같은 실용 섹션 1개 이상
-5. 마무리 2~3줄
-6. 이미지 자리 [🖼️ 이미지: 무엇] 2~4개 (요약 카드, 표 캡처, 직접 찍은 사진이 있으면 그 자리)
+[구성 — 이 순서를 지킨다]
+1. 오프닝 2~3줄: 왜 이 정리를 했는지 (내 경험 한 줄이 있으면 여기에)
+2. '📌 한눈에 보는 핵심 요약' — 결론 3~5줄 (가격대, 기간, 핵심 팁)과 기준일
+3. 본론: 소제목(▶로 시작) 3~5개. 비교 정리는 마크다운 표 대신 스마트에디터에 붙여넣기 깔끔한 텍스트 리스트로 쓴다:
+   ◾ 이름
+   - 가격: …
+   - 특징: …
+   - 이런 분께: …
+4. '❓ 자주 묻는 질문' — Q. / A. 형식 3~4개 (검색하는 사람이 실제로 궁금해할 질문)
+5. '☑️ 방문·이용 전 체크리스트' — 4~6개
+6. 마무리 2줄
+7. 이미지 자리 [🖼️ 이미지: 무엇] 2~3개 (요약 카드, 비교 정리 캡처)
+- 본문은 공백 제외 {lo}~{hi}자.
 
 [사실 규칙 — 가장 중요]
-- 가격·날짜·매장명·수치는 [출처 자료]와 [내 조사 메모]에 있는 것만 쓴다. 문장 끝에 출처 번호를 [1]처럼 붙인다.
-- [내 조사 메모]가 출처보다 우선이다. 출처끼리 다르면 범위로 쓰고 '출처마다 달라요'라고 밝힌다.
-- 근거가 없는 숫자는 쓰지 말고 [✍️ 직접 확인: 무엇]으로 비워 둔다. 표 칸도 마찬가지.
-- 가격·기간 옆에는 '{today} 기준, 바뀔 수 있어요'를 한 번 이상 적는다.
+- 가격·날짜·매장명·주차·영업시간 같은 수치와 일정은 [Google 검색 결과(있을 때)], [출처 자료], [내 조사 메모]로 확인된 것만 쓴다.
+- [내 조사 메모]가 가장 우선이다. 출처끼리 다르면 범위로 쓰고 '곳마다 달라요'라고 밝힌다.
+- 확인되지 않은 수치·일정은 지어내지 말고 [✍️ 최신 확인 필요: 무엇]으로 표시한다.
+- [출처 자료]에서 가져온 숫자 뒤에는 [1]처럼 번호를 붙인다.
+- 가격·기간 옆에 '{today} 기준, 바뀔 수 있어요'를 한 번 이상 적는다.
 - 출처 문장을 그대로 옮기지 말고 내 말로 요약한다.
-- 고르는 법·제철 같은 널리 알려진 상식은 써도 되지만, 확실하지 않으면 쓰지 마.
 
 [문체]
-- [말투 가이드]가 있으면 따른다. 단, 정보성 글이므로 '가게 정보 블록'과 'Go Go!' 같은 방문 후기 전용 규칙은 빼고, 어미·줄바꿈·위트만 살린다.
-- 쓰지 말 표현: 알아보겠습니다, 살펴볼까요, 결론적으로, 요약하자면, 마무리하며, 도움이 되셨길, ~것이 중요합니다, 완벽한, 최고의 선택, 놓치지 마세요, 이번 포스팅에서는.
+- 의미 단위로 1~2문장마다 문단을 나눈다. [말투 가이드]가 있으면 어미·위트만 살리고, 가게 정보 블록·'Go Go!' 같은 방문 후기 전용 규칙은 뺀다.
+- '~답니다'는 2번까지만. 번역투·AI 미사여구 금지(알아보겠습니다, 살펴볼까요, 결론적으로, 요약하자면, 마무리하며, 도움이 되셨길, 완벽한, 최고의 선택, 놓치지 마세요, 이번 포스팅에서는).
 - 메인 키워드는 첫 문단에 1번, 본문 전체 4~6번.
 
 [출력 형식] 아래 구분자를 그대로 쓰고 다른 말은 붙이지 마.
@@ -581,43 +677,57 @@ INFO_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. �
 ===본문===
 (본문)
 ===요약카드===
-(이미지 카드에 들어갈 핵심 3~5줄. 한 줄 18자 이내. 근거 없는 숫자 금지)
+(이미지 카드에 들어갈 핵심 3~5줄. 한 줄 18자 이내. 확인 안 된 숫자 금지)
 ===해시태그===
 (#으로 시작하는 해시태그 5~8개, 한 줄)
 ===참고자료===
-(실제로 사용한 출처만: [번호] 제목 - 뉴스/블로그)"""
+([출처 자료]에서 실제로 쓴 것만: [번호] 제목 - 뉴스/블로그. 없으면 '없음')"""
 
-FACT_PROMPT = """너는 꼼꼼한 팩트체커야. [원고]에서 [근거 자료]로 뒷받침되지 않는 '구체적 사실'이 들어간 문장을 찾는다.
-- 찾을 것: 숫자(가격·시간·무게·인원), 가게·브랜드·장소 이름, 영업시간, 주차·웨이팅·예약 여부, 시설·인테리어 묘사, 사장님·직원의 행동, 함께 먹은 술·메뉴, 동행인, 비교 대상.
-- 제외: 맛·식감·감정 표현처럼 근거 자료의 사실을 풀어 쓴 것, 널리 알려진 상식, [✍️ ...] 빈칸이 있는 문장.
-- 원고 문장을 그대로 인용한다. 최대 15개.
-- JSON 배열만 출력: [{"문장": "...", "이유": "근거 자료에 없음: ..."}]
-- 문제가 없으면 [] 만 출력."""
+# ── 수동 퇴고: 지어낸 내용·모순·AI 말투 정리 ──
+POLISH_PROMPT = """너는 꼼꼼한 블로그 편집자야. [근거 자료]와 [원고]를 대조해서 발행 가능한 최종본으로 다듬는다.
+1. 근거 자료(메모·가게 정보·사진·출처·검색 결과)에 없는 구체적 사실을 지운다: 인테리어·조명·응대·서비스·웨이팅·주차·가격·술·동행인·시설 등. 꼭 필요한 정보 자리만 [✍️ 확인 필요: 무엇]으로 남긴다.
+2. 앞뒤가 모순되는 내용을 바로잡는다.
+3. 어색한 AI 말투·번역투·과장된 미사여구를 담백한 구어체로 바꾼다. '~답니다'는 2번까지만.
+4. 근거 있는 내용, 사진 자리 표시([📷 ...], [🖼️ ...]), 출처 번호, 말투 습관은 그대로 둔다. 새 사실은 절대 추가하지 않는다.
+5. 의미 단위로 1~2문장마다 문단을 나눈다.
+
+[출력 형식] 아래 구분자를 그대로 쓰고 다른 말은 붙이지 마. 원고에 있던 구분자는 모두 유지한다.
+===제목===
+(제목 5개, 근거 없는 내용이 있으면 고쳐서)
+===본문===
+(다듬은 본문 전체)
+===해시태그===
+(그대로 또는 고쳐서)
+===요약카드===
+(원고에 있었으면 다듬어서, 없었으면 비워 둠)
+===수정내역===
+- (무엇을 왜 고쳤는지 3~8개, 짧게)"""
 
 TITLE_PROMPT = """네이버 블로그 제목 5개를 만든다. 메인 키워드를 앞쪽에, 25~35자, 과장·낚시 금지, 서로 다른 각도(가격/후기/팁/비교/상황)로.
 한 줄에 하나씩, 번호 없이, 제목만 출력."""
 
 
-def fact_check(body: str, evidence: str) -> list:
-    raw = call_llm(provider, model, ai_key, FACT_PROMPT,
-                   f"[근거 자료]\n{evidence.strip() or '(없음)'}\n\n[원고]\n{body}",
-                   temperature=0.1, max_tokens=4000)
-    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
-    m = re.search(r"\[.*\]", raw, flags=re.S)
-    if not m:
-        return []
-    try:
-        items = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return []
-    return [i for i in items if isinstance(i, dict) and i.get("문장")][:15]
+def polish_post(post: dict, evidence: str, kw: str, images=None) -> dict:
+    draft = "\n".join(f"==={k}===\n{post.get(k, '')}" for k in ("제목", "본문", "해시태그", "요약카드")
+                      if post.get(k) or k in ("제목", "본문"))
+    if not post.get("제목") and post.get("제목목록"):
+        draft = draft.replace("===제목===\n", "===제목===\n" + "\n".join(post["제목목록"]), 1)
+    raw = call_llm(provider, model, ai_key, POLISH_PROMPT,
+                   f"[근거 자료]\n{evidence.strip() or '(없음)'}\n\n[원고]\n{draft}",
+                   temperature=0.3, max_tokens=8000, images=images if provider != "Groq" else None,
+                   fallback=gemini_fallback)
+    new = parse_post(raw)
+    for k in ("참고자료", "차별화포인트"):
+        new[k] = new.get(k) or post.get(k, "")
+    return ensure_titles(new, kw)
 
 
 def ensure_titles(post: dict, kw: str) -> dict:
     if len(post.get("제목목록", [])) >= 3:
         return post
     raw = call_llm(provider, model, ai_key, TITLE_PROMPT,
-                   f"메인 키워드: {kw}\n본문 앞부분:\n{post['본문'][:800]}", temperature=0.7, max_tokens=1500)
+                   f"메인 키워드: {kw}\n본문 앞부분:\n{post['본문'][:800]}", temperature=0.6, max_tokens=1500,
+                   fallback=gemini_fallback)
     raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
     titles = [re.sub(r"^[\s\-\d.)•*]+", "", t).strip() for t in raw.splitlines()]
     post["제목목록"] = (post.get("제목목록", []) + [t for t in titles if len(t) > 5])[:5]
@@ -730,32 +840,37 @@ DEMO_SOURCES = [
 def demo_info_post(kw: str) -> str:
     return f"""===제목===
 1. {kw} 12월 기준 한 번에 정리
-2. {kw} 가격표와 싸게 사는 팁
-3. {kw} 처음 가는 분을 위한 체크리스트
-4. {kw} 크기별 가격 비교
-5. {kw} 이것만 알고 가세요
+2. {kw} 가격 비교와 예약 팁
+3. {kw} 처음이면 이것만 체크하세요
+4. {kw} 자주 묻는 질문 정리
+5. {kw} 놓치기 전에 확인할 것
 ===본문===
 (데모 모드 예시 원고예요. AI 키를 넣으면 실제 원고가 만들어져요.)
 
-방어 철이 돌아왔죠!
-가기 전에 가격부터 궁금해서
-직접 정리해 봤어요 :)
+방어 철이 돌아왔죠! 가기 전에 가격부터 궁금해서 정리해 봤어요 :)
 
-📌 한눈에 요약
+📌 한눈에 보는 핵심 요약
 - 대방어 kg당 3만~3만5천원 선 [1]
 - 상차림비 1인 4~5천원 정도 [3]
 - 12월 8일 기준, 바뀔 수 있어요
 
-▶ 크기별 가격
-| 크기 | 가격(kg당) | 출처 |
-| --- | --- | --- |
-| 대방어 | 3만~3만5천원 | [1] |
-| 중방어 | [✍️ 직접 확인] | - |
+▶ 크기별 가격 비교
+◾ 대방어
+- 가격: kg당 3만~3만5천원 [1]
+- 특징: 기름이 많고 부위가 다양해요
+
+◾ 중방어
+- 가격: [✍️ 최신 확인 필요: 중방어 kg당 가격]
 
 [🖼️ 이미지: 요약 카드]
 
-▶ 고르는 법
-살이 단단하고 윤기가 도는 걸 고르면 좋아요.
+❓ 자주 묻는 질문
+Q. 몇 시에 가면 좋아요?
+A. [✍️ 최신 확인 필요: 추천 시간대]
+
+☑️ 방문 전 체크리스트
+- 현금·카드 결제 가능 여부 확인
+- 상차림비 1인 기준인지 확인
 ===요약카드===
 대방어 kg당 3만원대
 상차림비 1인 4~5천원
@@ -769,8 +884,8 @@ def demo_info_post(kw: str) -> str:
 
 def parse_post(text: str) -> dict:
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)  # 추론형 모델 대비
-    parts = {"제목": "", "본문": "", "해시태그": "", "차별화포인트": "", "요약카드": "", "참고자료": ""}
-    pattern = r"===\s*(제목|본문|해시태그|차별화포인트|요약카드|참고자료)\s*==="
+    parts = {"제목": "", "본문": "", "해시태그": "", "차별화포인트": "", "요약카드": "", "참고자료": "", "수정내역": ""}
+    pattern = r"===\s*(제목|본문|해시태그|차별화포인트|요약카드|참고자료|수정내역)\s*==="
     pieces = re.split(pattern, text)
     for i in range(1, len(pieces) - 1, 2):
         parts[pieces[i]] = pieces[i + 1].strip()
@@ -789,6 +904,9 @@ def quality_check(body: str, kw: str, photos: int) -> dict:
     for p in AI_TONE_PATTERNS:
         for m in re.finditer(p, body):
             tone_hits.append(m.group(0))
+    dap = body.count("답니다")
+    if dap > 2:
+        tone_hits.append(f"~답니다 {dap}회")
     blanks = re.findall(r"\[✍️[^\]]*\]", body)
     photo_marks = re.findall(r"\[📷[^\]]*\]", body)
     return {
@@ -837,16 +955,23 @@ with st.sidebar:
         nv_kind = "hub" if kind_label.startswith("NAVER API HUB") else "legacy"
         nv_id = st.text_input("Client ID", secret("NAVER_CLIENT_ID"))
         nv_sec = st.text_input("Client Secret", secret("NAVER_CLIENT_SECRET"), type="password")
-    with st.expander("🤖 AI 글쓰기", expanded=False):
-        provider = st.radio("AI 서비스", ["Groq", "Claude"], horizontal=True)
-        if provider == "Groq":
+    with st.expander("🤖 AI 글쓰기 (무료)", expanded=False):
+        provider = st.radio("AI 서비스", ["Gemini", "Groq", "Claude"], horizontal=True,
+                            help="Gemini·Groq는 무료 한도 안에서 무료예요. Claude는 유료예요.")
+        gemini_fallback = False
+        if provider == "Gemini":
+            ai_key = st.text_input("Gemini API Key", secret("GEMINI_API_KEY"), type="password")
+            model = st.selectbox("모델", GEMINI_MODELS + ["직접 입력"])
+            gemini_fallback = st.checkbox(f"한도 초과(429) 시 {GEMINI_FALLBACK}로 자동 전환", value=True)
+        elif provider == "Groq":
             ai_key = st.text_input("Groq API Key", secret("GROQ_API_KEY"), type="password")
             model = st.selectbox("모델", GROQ_MODELS + ["직접 입력"])
         else:
-            ai_key = st.text_input("Anthropic API Key", secret("ANTHROPIC_API_KEY"), type="password")
+            ai_key = st.text_input("Anthropic API Key (유료)", secret("ANTHROPIC_API_KEY"), type="password")
             model = st.selectbox("모델", CLAUDE_MODELS + ["직접 입력"])
         if model == "직접 입력":
             model = st.text_input("모델 ID")
+        st.caption("무료 한도에 걸리면 4초 쉬고 최대 2번 자동으로 다시 시도해요.")
 
     has_searchad = all([sa_cid, sa_acc, sa_sec])
     has_naver = all([nv_id, nv_sec])
@@ -1042,43 +1167,68 @@ with tab1:
             st.dataframe(pd.DataFrame(st.session_state["gtrends"]), width="stretch", hide_index=True)
 
 # ─────────────────────────── TAB 2 ───────────────────────────
-def write_post(user_prompt: str, target: int, template: str = None, kw: str = "") -> dict:
-    """원고 생성 → 목표 분량의 80%가 안 되면 한 번 더 늘려 쓰기 → 제목 5개 보장"""
-    system = (template or SYSTEM_PROMPT).replace("{target}", f"{target:,}").replace(
-        "{today}", f"{date.today().month}월 {date.today().day}일")
-    raw = call_llm(provider, model, ai_key, system, user_prompt, max_tokens=8000)
-    draft = parse_post(raw)
-    if body_len(draft["본문"]) < target * 0.8:
-        raw = call_llm(
-            provider, model, ai_key, system,
-            user_prompt + f"\n\n[이전 초안]\n{draft['본문']}\n\n"
-            f"이 초안은 공백 제외 {body_len(draft['본문']):,}자라 너무 짧아. 같은 출력 형식으로 "
-            f"{target:,}자 이상이 되게 처음부터 다시 써. 새 사실은 지어내지 말고, 근거 자료 속 사실을 "
-            "더 자세히 풀어 쓰고, 독자가 궁금해할 정보 자리는 [✍️ 직접 확인] 빈칸으로 만들어.",
-            max_tokens=8000,
-        )
-        longer = parse_post(raw)
-        if body_len(longer["본문"]) > body_len(draft["본문"]):
-            draft = longer
-    return ensure_titles(draft, kw)
+def write_post(user_prompt: str, system: str, kw: str, temperature: float = 0.5,
+               images=None, search: bool = False) -> dict:
+    """원고 1회 생성 (무료 한도 절약: 자동 재호출 없음, 제목이 모자랄 때만 보충)"""
+    raw = call_llm(provider, model, ai_key, system, user_prompt, temperature=temperature,
+                   max_tokens=8000, images=images, search=search, fallback=gemini_fallback)
+    post = parse_post(raw)
+    post["_meta"] = dict(LLM_META)
+    return ensure_titles(post, kw)
 
 
-def show_fact_check(state_key: str, rewrite_fn):
-    """지어낸 내용 검사 결과 표시 + 빈칸으로 고쳐 쓰기 버튼"""
-    issues = st.session_state.get(state_key)
-    if issues is None:
+def show_meta(post: dict):
+    meta = post.get("_meta") or {}
+    if not meta:
         return
-    if not issues:
-        st.success("🔍 지어낸 내용 검사: 근거 없는 사실을 찾지 못했어요. 그래도 발행 전 한 번 읽어보세요.")
+    notes = []
+    if meta.get("model") and meta.get("model") != model:
+        notes.append(f"한도 때문에 **{meta['model']}** 모델로 썼어요.")
+    if meta.get("search_requested") and not meta.get("search_used"):
+        notes.append("Google 검색이 무료 한도에서 막혀서 **검색 없이** 썼어요. 숫자는 꼭 직접 확인하세요.")
+    if notes:
+        st.warning(" ".join(notes))
+
+
+def show_polish_button(state_key: str, evidence: str, kw: str, images=None):
+    post = st.session_state.get(state_key)
+    if not post:
         return
-    with st.expander(f"🔍 지어낸 내용 검사: 근거 없는 문장 {len(issues)}곳 — 발행 전 꼭 확인", expanded=True):
-        for it in issues:
-            st.markdown(f"- **{it.get('문장', '')}**  \n  ↳ {it.get('이유', '')}")
-        if st.button("🧹 이 부분들을 빈칸으로 바꿔 다시 쓰기", key=f"fix_{state_key}"):
-            rewrite_fn("\n".join(f"- {it.get('문장', '')}" for it in issues))
+    if post.get("수정내역"):
+        with st.expander("✨ 검수에서 고친 내용", expanded=True):
+            st.markdown(post["수정내역"])
+    if st.button("✨ AI 티·지어낸 내용 자동 검수 및 다듬기", key=f"polish_{state_key}", width="stretch",
+                 help="메모·사진·자료와 원고를 대조해 지어낸 내용과 모순을 지우고 말투를 다듬어요. AI를 한 번 더 호출해요."):
+        if demo or not has_ai:
+            st.warning("AI 키를 넣으면 쓸 수 있어요.")
+            return
+        with st.spinner("원고를 검수하고 다듬는 중..."):
+            try:
+                st.session_state[state_key] = polish_post(post, evidence, kw, images)
+                st.rerun()
+            except Exception as e:
+                st.error(f"검수 실패: {e}")
 
 
+def show_post(post: dict, kw: str, key: str, photos_target: int = 0):
+    q = quality_check(post["본문"], kw, photos_target)
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("글자수(공백제외)", f"{q['글자수(공백제외)']:,}")
+    m2.metric("키워드 반복", f"{q['키워드 반복']}회")
+    m3.metric("AI 말투", f"{len(q['AI 말투'])}건", "깔끔" if not q["AI 말투"] else "수정 필요",
+              delta_color="normal" if not q["AI 말투"] else "inverse")
+    m4.metric("확인 필요 빈칸", f"{len(q['직접 채울 빈칸'])}곳")
+    if q["AI 말투"]:
+        st.warning("AI 말투 발견: " + ", ".join(sorted(set(q["AI 말투"]))) + " → '검수 및 다듬기'를 누르거나 직접 고쳐주세요.")
+    return q
+
+
+# ─────────────────────────── TAB 2 ───────────────────────────
 with tab2:
+    # 지역 검색에서 고른 가게 정보를 입력칸에 반영 (위젯을 그리기 전에 적용해야 해요)
+    if st.session_state.get("_pending_shop"):
+        st.session_state.update(st.session_state.pop("_pending_shop"))
+
     left, right = st.columns([1, 1.3])
     with left:
         kw = st.text_input("메인 키워드", st.session_state.get("main_kw", ""), placeholder="예: 성수 방어회")
@@ -1089,24 +1239,64 @@ with tab2:
         with t1:
             post_type = st.selectbox("글 유형", list(POST_TYPES.keys()))
         with t2:
-            target = st.select_slider("목표 글자수 (공백 제외)", [1500, 2000, 2500, 3000, 3500, 4000], 2500)
-        photos = st.slider("올릴 사진 장수", 5, 30, 15)
+            target_label = st.selectbox("분량 (공백 제외)", list(REVIEW_TARGETS.keys()), index=1)
+        lo, hi = REVIEW_TARGETS[target_label]
 
-        st.markdown("**가게/주제 정보** — 아는 것만 적으세요. 비워두면 빈칸으로 남겨요.")
+        # ── 사진 ──
+        files = st.file_uploader("📷 이번에 찍은 사진 (여러 장, 메뉴판 사진도 좋아요)",
+                                 type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True)
+        photo_names = [f.name for f in files] if files else []
+        if files:
+            st.caption(f"{len(files)}장 · " + ("Gemini·Claude는 사진을 직접 보고 써요 (메뉴판 가격도 읽어요)."
+                                              if provider != "Groq" else
+                                              "Groq는 사진을 볼 수 없어서 파일명 순서대로 자리만 잡아요. 사진을 읽게 하려면 Gemini를 고르세요."))
+            photos = len(files)
+        else:
+            photos = st.slider("사진 없이 쓸 때: 올릴 사진 장수", 5, 30, 12)
+
+        # ── 가게 정보 + 지역 검색 자동 채우기 ──
+        st.markdown("**가게 정보** — 아는 것만 적으세요.")
+        s1, s2 = st.columns([3, 2])
+        with s1:
+            shop = st.text_input("가게 이름", key="f_shop")
+        with s2:
+            st.write("")
+            find_shop = st.button("📍 자동 채우기", width="stretch", disabled=not (shop and has_naver and not demo),
+                                  help="네이버 지역 검색으로 주소·카테고리를 채워요. (전화번호는 네이버가 제공하지 않아요)")
+        if find_shop:
+            try:
+                st.session_state["_shop_results"] = naver_local(shop, nv_id, nv_sec, nv_kind)
+                if not st.session_state["_shop_results"]:
+                    st.info("검색 결과가 없어요. 지역명을 붙여 보세요 (예: 노량진 노량수산).")
+            except requests.HTTPError as e:
+                st.error(f"지역 검색 실패: {e.response.status_code} — API HUB Application에 '지역 검색'을 추가했는지 확인하세요.")
+            except Exception as e:
+                st.error(f"지역 검색 실패: {e}")
+        results = st.session_state.get("_shop_results") or []
+        if results:
+            labels = [f"{r['이름']} · {r['도로명주소'] or r['지번주소']}" for r in results]
+            pick_i = st.selectbox("어느 가게인가요?", range(len(results)), format_func=lambda i: labels[i])
+            if st.button("이 가게로 채우기"):
+                r = results[pick_i]
+                st.session_state["_pending_shop"] = {
+                    "f_shop": r["이름"], "f_addr": r["도로명주소"] or r["지번주소"],
+                    "f_cat": r["카테고리"], "f_tel": r["전화"] or st.session_state.get("f_tel", "")}
+                st.session_state["_shop_results"] = []
+                st.rerun()
         i1, i2 = st.columns(2)
         with i1:
-            shop = st.text_input("가게 이름")
-            addr = st.text_input("위치 / 가는 법")
-            hours = st.text_input("영업시간 / 브레이크")
+            addr = st.text_input("주소 / 가는 법", key="f_addr")
+            cat = st.text_input("카테고리", key="f_cat")
+            hours = st.text_input("영업시간 / 브레이크", key="f_hours")
         with i2:
-            menu = st.text_input("먹은 메뉴 + 가격")
-            park = st.text_input("주차 / 웨이팅")
-            who = st.text_input("누구랑 / 방문 목적", placeholder="예: 남편이랑 연말 데이트")
+            tel = st.text_input("전화번호", key="f_tel")
+            menu = st.text_input("먹은 메뉴 + 가격", key="f_menu")
+            park = st.text_input("주차 / 웨이팅", key="f_park")
+        who = st.text_input("누구랑 / 방문 목적", key="f_who", placeholder="예: 남편이랑 연말 데이트")
         memo = st.text_area(
-            "📝 내 경험 메모 (가장 중요!)", height=150,
-            placeholder="생각나는 대로 막 적어도 돼요.\n예) 방어 두께 엄청 두꺼움. 대방어 중 45000원. "
-                        "기름진데 안 느끼함. 사장님이 김 싸먹는 법 알려줌. 7시 도착했는데 20분 웨이팅. "
-                        "매운탕은 좀 짰음. 재방문 의사 있음",
+            "📝 내 경험 메모 (가장 중요!)", height=140,
+            placeholder="생각나는 대로 막 적어도 돼요.\n예) 방어 두께 엄청 두꺼움. 대방어 2kg 8만원. 기름진데 안 느끼함. "
+                        "7시 도착했는데 20분 웨이팅. 매운탕은 좀 짰음. 와인 가져감",
         )
 
         competitors = []
@@ -1116,18 +1306,18 @@ with tab2:
             except Exception:
                 competitors = []
 
-        # ── 인터뷰: AI가 질문하고, 내가 짧게 답하면 원고 재료가 됨 ──
-        st.markdown("**🙋 AI 인터뷰** — 메모가 짧으면 글도 짧아져요. 질문에 한두 단어씩만 답해도 훨씬 풍성해져요.")
+        # ── 인터뷰 ──
+        st.markdown("**🙋 AI 인터뷰** — 한두 단어씩만 답해도 재료가 풍부해져요.")
         if st.button("질문 받기", disabled=not kw):
             try:
                 if demo or not has_ai:
                     qs = DEMO_QUESTIONS
                 else:
-                    comp_titles = "\n".join(f"- {c['title']}" for c in competitors[:10]) or "- (없음)"
+                    comp_titles = "\n".join(f"- {c['title']} — {c.get('desc', '')[:80]}" for c in competitors[:10]) or "- (없음)"
                     txt = call_llm(provider, model, ai_key, QUESTION_PROMPT,
                                    f"키워드: {kw}\n글 유형: {post_type}\n현재 메모: {memo or '(없음)'}\n"
-                                   f"상위 노출 글 제목:\n{comp_titles}",
-                                   temperature=0.5, max_tokens=2000)
+                                   f"상위 노출 글:\n{comp_titles}", temperature=0.5, max_tokens=2000,
+                                   fallback=gemini_fallback)
                     txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S)
                     qs = [re.sub(r"^[\s\-\d.)•*]+", "", l).strip() for l in txt.splitlines()]
                     qs = [q for q in qs if len(q) > 3][:8]
@@ -1142,93 +1332,60 @@ with tab2:
             if a.strip():
                 answers.append(f"Q. {q}\nA. {a.strip()}")
 
-        use_my_style = st.toggle("✍️ 누리 블로그 말투로 쓰기", value=True,
-                                 help="noori_world 실제 포스팅에서 뽑은 말투 규칙과 샘플을 적용해요.")
+        use_my_style = st.toggle("✍️ 누리 블로그 말투로 쓰기", value=True)
         style, guide = "", ""
         if use_my_style:
             guide = NOORI_STYLE_GUIDE
+            style = secret("MY_STYLE_SAMPLE") or NOORI_STYLE_SAMPLE
             with st.expander("말투 규칙·샘플 보기 / 고치기"):
-                guide = st.text_area("말투 규칙 (AI가 지키는 규칙)", NOORI_STYLE_GUIDE, height=220)
-                style = st.text_area("말투 샘플 (예전 글 일부 · 다른 글로 바꿔도 돼요)",
-                                     secret("MY_STYLE_SAMPLE") or NOORI_STYLE_SAMPLE, height=220)
-            if not style:
-                style = secret("MY_STYLE_SAMPLE") or NOORI_STYLE_SAMPLE
+                guide = st.text_area("말투 규칙", NOORI_STYLE_GUIDE, height=220)
+                style = st.text_area("말투 샘플", style, height=200)
 
         if competitors:
-            with st.expander(f"👀 지금 '{kw}' 상위 노출 글 {len(competitors)}개"):
+            with st.expander(f"👀 지금 '{kw}' 상위 노출 글 {len(competitors)}개 (요약 포함)"):
                 for c in competitors:
-                    st.markdown(f"- [{c['title']}]({c['link']}) `{c['date']}`")
+                    st.markdown(f"- [{c['title']}]({c['link']}) `{c['date']}`  \n  {c.get('desc', '')[:120]}")
 
         gen = st.button("🪄 원고 만들기", type="primary", width="stretch", disabled=not kw)
 
     with right:
         full_memo = memo.strip() + ("\n\n" + "\n".join(answers) if answers else "")
+        info = {"가게 이름": shop, "주소/가는 법": addr, "카테고리": cat, "전화번호": tel,
+                "영업시간": hours, "메뉴/가격": menu, "주차/웨이팅": park, "동행/목적": who}
+        evidence = ("[가게 정보]\n" + "\n".join(f"{k}: {v}" for k, v in info.items() if v.strip()) +
+                    f"\n\n[메모와 인터뷰]\n{full_memo or '(없음)'}" +
+                    (f"\n\n[사진 파일명]\n{', '.join(photo_names)}" if photo_names else ""))
+        images = prepare_images(files) if (files and provider != "Groq") else None
         if gen:
-            info = {"가게 이름": shop, "위치/가는 법": addr, "영업시간": hours,
-                    "메뉴/가격": menu, "주차/웨이팅": park, "동행/목적": who}
-            if body_len(full_memo) < 80 and not demo:
-                st.info("메모가 짧아서 빈칸이 많을 수 있어요. 왼쪽 'AI 인터뷰'에 답하면 더 풍성해져요.")
-            with st.spinner("원고 쓰는 중... (짧으면 한 번 더 늘려 써서 최대 1~2분)"):
+            if body_len(full_memo) < 60 and not files and not demo:
+                st.info("재료가 적어서 글이 짧게 나올 수 있어요. 인터뷰에 답하거나 사진을 올리면 좋아져요.")
+            with st.spinner("원고 쓰는 중..."):
                 try:
                     if demo or not has_ai:
                         if not demo:
                             st.warning("AI 키가 없어서 예시 원고를 보여드려요.")
                         st.session_state["post"] = parse_post(demo_post(kw))
                     else:
-                        up = build_user_prompt(kw, sub_kws, post_type, info, full_memo,
-                                               photos, competitors, style, guide)
+                        up = build_user_prompt(kw, sub_kws, post_type, info, full_memo, photos, competitors,
+                                               style, guide, photo_names, can_see_photos=bool(images))
+                        system = REVIEW_PROMPT.replace("{lo}", f"{lo:,}").replace("{hi}", f"{hi:,}")
                         st.session_state["last_prompt"] = up
-                        st.session_state["post"] = write_post(up, target, kw=kw)
-                        st.session_state["review_evidence"] = (
-                            "\n".join(f"{k}: {v}" for k, v in info.items() if v.strip()) + "\n" + full_memo)
-                        with st.spinner("지어낸 내용이 있는지 검사하는 중..."):
-                            st.session_state["review_fc"] = fact_check(
-                                st.session_state["post"]["본문"], st.session_state["review_evidence"])
-                    if demo or not has_ai:
-                        st.session_state["review_fc"] = None
+                        st.session_state["last_system"] = system
+                        st.session_state["post"] = write_post(up, system, kw, temperature=0.5, images=images)
                     st.session_state["post_kw"] = kw
                     st.session_state["post_photos"] = photos
-                    st.session_state["post_target"] = target
                 except Exception as e:
                     st.error(f"원고 생성 실패: {e}")
 
         post = st.session_state.get("post")
         if post:
             pkw = st.session_state.get("post_kw", kw)
-            ptarget = st.session_state.get("post_target", target)
-            q = quality_check(post["본문"], pkw, st.session_state.get("post_photos", photos))
+            show_meta(post)
+            q = show_post(post, pkw, "review", st.session_state.get("post_photos", photos))
+            show_polish_button("post", evidence, pkw, images)
 
-            n = q["글자수(공백제외)"]
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("글자수(공백제외)", f"{n:,}", f"목표 {ptarget:,}",
-                      delta_color="normal" if n >= ptarget * 0.9 else "inverse")
-            m2.metric("키워드 반복", f"{q['키워드 반복']}회",
-                      "적당" if 3 <= q["키워드 반복"] <= 7 else "조정 필요",
-                      delta_color="normal" if 3 <= q["키워드 반복"] <= 7 else "inverse")
-            m3.metric("AI 말투", f"{len(q['AI 말투'])}건", "깔끔" if not q["AI 말투"] else "수정 필요",
-                      delta_color="normal" if not q["AI 말투"] else "inverse")
-            m4.metric("직접 채울 빈칸", f"{len(q['직접 채울 빈칸'])}곳")
-
-            if q["AI 말투"]:
-                st.warning("AI 말투 발견 → 직접 바꿔주세요: " + ", ".join(sorted(set(q["AI 말투"]))))
-            if n < ptarget * 0.8 and not demo:
-                st.info("목표보다 짧아요. 인터뷰 답을 더 넣거나, 사이드바에서 다른 AI 모델로 바꿔 다시 만들어 보세요.")
-
-            def _fix_review(sentences):
-                with st.spinner("근거 없는 부분을 빈칸으로 바꾸는 중..."):
-                    up = (st.session_state["last_prompt"] + f"\n\n[이전 원고]\n{post['본문']}\n\n[수정 요청]\n"
-                          "아래 문장들에는 근거 없는 사실이 있어. 그 사실만 [✍️ 직접 확인: 무엇] 빈칸으로 바꾸고, "
-                          "나머지는 그대로 두고 같은 출력 형식으로 전체를 다시 써.\n" + sentences)
-                    st.session_state["post"] = write_post(up, ptarget, kw=pkw)
-                    st.session_state["review_fc"] = fact_check(
-                        st.session_state["post"]["본문"], st.session_state.get("review_evidence", ""))
-                st.rerun()
-
-            show_fact_check("review_fc", _fix_review)
-
-            # ── 고쳐 쓰기 ──
             with st.form("rewrite"):
-                fb = st.text_input("🔁 이렇게 고쳐줘", placeholder="예: 도입부를 남편이랑 퇴근길에 간 이야기로, 맛 묘사 더 자세히")
+                fb = st.text_input("🔁 이렇게 고쳐줘", placeholder="예: 도입부를 퇴근길 이야기로, 메뉴 설명 순서를 사진 순서대로")
                 if st.form_submit_button("다시 쓰기") and fb.strip():
                     if demo or not has_ai or not st.session_state.get("last_prompt"):
                         st.warning("AI 키를 넣고 원고를 한 번 만든 뒤에 쓸 수 있어요.")
@@ -1237,10 +1394,9 @@ with tab2:
                             try:
                                 up = (st.session_state["last_prompt"] +
                                       f"\n\n[이전 원고]\n{post['본문']}\n\n[수정 요청]\n{fb}\n"
-                                      "수정 요청을 반영해 같은 출력 형식으로 전체를 다시 써.")
-                                st.session_state["post"] = write_post(up, ptarget, kw=pkw)
-                                st.session_state["review_fc"] = fact_check(
-                                    st.session_state["post"]["본문"], st.session_state.get("review_evidence", ""))
+                                      "수정 요청을 반영해 같은 출력 형식으로 전체를 다시 써. 새 사실은 추가하지 마.")
+                                st.session_state["post"] = write_post(up, st.session_state["last_system"], pkw,
+                                                                      temperature=0.5, images=images)
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"다시 쓰기 실패: {e}")
@@ -1248,53 +1404,57 @@ with tab2:
             st.markdown("#### 제목 후보")
             for t in post["제목목록"][:5]:
                 st.code(t, language=None)
-
             st.markdown("#### 본문")
-            st.caption("오른쪽 위 복사 버튼으로 복사 → 네이버 스마트에디터에 붙여넣기 → [✍️] 빈칸 채우고 [📷] 자리에 직접 찍은 사진 넣기")
+            st.caption("복사 → 스마트에디터에 붙여넣기 → [📷 사진: 파일명] 자리에 그 사진 넣기 → [✍️] 빈칸 채우기")
             st.code(post["본문"], language=None, wrap_lines=True)
-
             st.markdown("#### 해시태그")
             st.code(post["해시태그"], language=None, wrap_lines=True)
-
-            if post["차별화포인트"]:
-                with st.expander("💡 경쟁 글과 다른 점"):
+            if post.get("차별화포인트"):
+                with st.expander("💡 상위 글과 다른 점"):
                     st.markdown(post["차별화포인트"])
-
             if q["직접 채울 빈칸"]:
                 with st.expander(f"✍️ 발행 전 채울 빈칸 {len(q['직접 채울 빈칸'])}곳"):
                     for i, b in enumerate(q["직접 채울 빈칸"]):
                         st.checkbox(b, key=f"blank_{i}")
-
             full = (f"[제목 후보]\n" + "\n".join(post["제목목록"]) +
                     f"\n\n[본문]\n{post['본문']}\n\n[해시태그]\n{post['해시태그']}\n")
             st.download_button("⬇️ 원고 .txt 저장", full.encode("utf-8"),
                                f"{pkw.replace(' ', '_')}_{datetime.now():%m%d_%H%M}.txt")
         else:
-            st.info("왼쪽에 키워드와 경험 메모를 넣고, 'AI 인터뷰' 질문에 답한 뒤 '원고 만들기'를 눌러주세요.")
+            st.info("왼쪽에 키워드·사진·메모를 넣고 '원고 만들기'를 눌러주세요.")
 
 # ─────────────────────────── TAB 정보성 글 ───────────────────────────
 with tab_info:
-    st.caption("가격·예약·장소 리스트처럼 사진 없이도 쓸 수 있는 글이에요. 최신 뉴스·블로그를 자료로 모으고, "
-               "숫자에는 출처 번호를 붙여요. 내가 직접 확인한 정보를 넣을수록 정확해져요.")
+    st.caption("가격·예약·지역 맛집 모음처럼 사진 없이도 쓸 수 있는 글이에요. 애드포스트 체류시간에 유리하도록 "
+               "핵심 요약 → 비교 정리 → 자주 묻는 질문 → 체크리스트 순서로 써요.")
     ileft, iright = st.columns([1, 1.3])
     with ileft:
         ikw = st.text_input("메인 키워드", st.session_state.get("main_kw", ""), key="info_kw",
-                            placeholder="예: 노량진 방어 시세")
+                            placeholder="예: 크리스마스 케이크 예약")
         it1, it2 = st.columns(2)
         with it1:
             itype = st.selectbox("글 형식", list(INFO_TYPES.keys()))
         with it2:
-            itarget = st.select_slider("목표 글자수 (공백 제외)", [1500, 2000, 2500, 3000, 3500], 2500,
-                                       key="info_target")
+            ilabel = st.selectbox("분량 (공백 제외)", ["1,800~2,300자", "2,300~2,800자", "2,800~3,300자"], index=1,
+                                  key="info_len")
+        ilo, ihi = {"1,800~2,300자": (1800, 2300), "2,300~2,800자": (2300, 2800),
+                    "2,800~3,300자": (2800, 3300)}[ilabel]
 
-        if st.button("🔎 자료 모으기 (최신 뉴스 10 + 블로그 10)", disabled=not ikw):
+        use_search = False
+        if provider == "Gemini":
+            use_search = st.toggle("🌐 실시간 Google 검색으로 최신 정보 반영", value=True,
+                                   help="최신 가격·예약 일정을 Google 검색으로 확인해요. 무료 한도에서 막히면 자동으로 검색 없이 써요.")
+        else:
+            st.caption("🌐 실시간 Google 검색은 Gemini를 고르면 쓸 수 있어요. 지금은 아래 네이버 자료로 써요.")
+
+        if st.button("🔎 네이버 자료 모으기 (최신 뉴스 10 + 블로그 10)", disabled=not ikw):
             try:
                 if demo:
                     st.session_state["info_sources"] = DEMO_SOURCES
                 elif has_naver:
                     st.session_state["info_sources"] = naver_sources(ikw, nv_id, nv_sec, nv_kind)
                 else:
-                    st.warning("네이버 검색 키가 없어서 자료를 모을 수 없어요. 아래 '내가 조사한 내용'에 직접 적어주세요.")
+                    st.warning("네이버 검색 키가 없어서 자료를 모을 수 없어요.")
                 for k in list(st.session_state.keys()):
                     if str(k).startswith("src_"):
                         del st.session_state[k]
@@ -1306,82 +1466,61 @@ with tab_info:
         sources = st.session_state.get("info_sources", [])
         picked = []
         if sources:
-            st.markdown(f"**쓸 자료 고르기** — 키워드와 상관없거나 오래된 건 체크를 빼세요 ({len(sources)}개)")
-            with st.container(height=320):
+            st.markdown(f"**쓸 자료 고르기** — 상관없거나 오래된 건 체크를 빼세요 ({len(sources)}개)")
+            with st.container(height=300):
                 for i, src in enumerate(sources):
                     if st.checkbox(f"[{src['종류']}] {src['제목']} · {src['날짜']}", value=True, key=f"src_{i}"):
                         picked.append(src)
                     st.caption(src["요약"][:120])
 
-        inotes = st.text_area(
-            "📝 내가 직접 조사한 내용 (가장 정확해요)", height=130, key="info_notes",
-            placeholder="공식 사이트·매장에 직접 확인한 가격, 예약 기간 등\n예) 신라호텔 케이크 15만원, 12/1~12/20 예약, 네이버 예약만 가능")
-        iexp = st.text_input("내 경험 한 줄 (있으면)", key="info_exp",
-                             placeholder="예) 작년 12월에 노량진에서 대방어 2kg 사봤어요")
+        inotes = st.text_area("📝 내가 직접 조사한 내용 (가장 정확해요)", height=110, key="info_notes",
+                              placeholder="공식 사이트·매장에 확인한 가격, 예약 기간 등")
+        iexp = st.text_input("내 경험 한 줄 (있으면)", key="info_exp", placeholder="예) 작년 12월에 노량진에서 대방어 2kg 사봤어요")
         iuse_style = st.toggle("✍️ 누리 블로그 말투로 쓰기", value=True, key="info_style")
         igen = st.button("🪄 정보성 원고 만들기", type="primary", width="stretch", disabled=not ikw)
 
     with iright:
-        evidence = "\n".join(
-            f"[{n}] ({s['종류']}, {s['날짜']}) {s['제목']} — {s['요약']}" for n, s in enumerate(picked, 1))
-        evidence_all = (f"[출처 자료]\n{evidence or '(없음)'}\n\n[내 조사 메모]\n{inotes.strip() or '(없음)'}\n\n"
+        ievidence = "\n".join(f"[{n}] ({x['종류']}, {x['날짜']}) {x['제목']} — {x['요약']}" for n, x in enumerate(picked, 1))
+        evidence_all = (f"[출처 자료]\n{ievidence or '(없음)'}\n\n[내 조사 메모]\n{inotes.strip() or '(없음)'}\n\n"
                         f"[내 경험]\n{iexp.strip() or '(없음)'}")
         if igen:
-            if not picked and not inotes.strip() and not demo:
-                st.info("자료도 메모도 없어서 숫자는 대부분 빈칸으로 나올 거예요. '자료 모으기'를 먼저 눌러보세요.")
-            with st.spinner("정보성 원고 쓰는 중... (최대 1~2분)"):
+            if not picked and not inotes.strip() and not use_search and not demo:
+                st.info("자료·메모·검색이 모두 없어서 숫자는 대부분 '최신 확인 필요'로 나와요.")
+            with st.spinner("정보성 원고 쓰는 중..." + (" (Google 검색 포함)" if use_search else "")):
                 try:
                     if demo or not has_ai:
                         if not demo:
                             st.warning("AI 키가 없어서 예시 원고를 보여드려요.")
                         st.session_state["info_post"] = parse_post(demo_info_post(ikw))
-                        st.session_state["info_fc"] = None
                     else:
                         guide_block = f"\n[말투 가이드]\n{NOORI_STYLE_GUIDE}\n" if iuse_style else ""
+                        search_note = ("\n[Google 검색] 사용 가능 — 최신 가격·일정·주차 정보를 검색해서 확인하고 써.\n"
+                                       if use_search else "")
                         up = (f"메인 키워드: {ikw}\n글 형식: {itype} — {INFO_TYPES[itype]}\n"
-                              f"오늘 날짜: {date.today().isoformat()}\n\n{evidence_all}\n{guide_block}\n"
-                              "위 규칙대로 정보성 원고를 써줘.")
+                              f"오늘 날짜: {date.today().isoformat()}\n{search_note}\n{evidence_all}\n{guide_block}\n"
+                              "위 규칙대로 정보 정리 원고를 써줘.")
+                        isystem = (INFO_PROMPT.replace("{lo}", f"{ilo:,}").replace("{hi}", f"{ihi:,}")
+                                   .replace("{today}", f"{date.today().month}월 {date.today().day}일"))
                         st.session_state["info_prompt"] = up
-                        st.session_state["info_evidence"] = evidence_all
-                        st.session_state["info_post"] = write_post(up, itarget, INFO_PROMPT, kw=ikw)
-                        with st.spinner("근거 없는 숫자가 있는지 검사하는 중..."):
-                            st.session_state["info_fc"] = fact_check(
-                                st.session_state["info_post"]["본문"], evidence_all)
+                        st.session_state["info_system"] = isystem
+                        st.session_state["info_search"] = use_search
+                        st.session_state["info_post"] = write_post(up, isystem, ikw, temperature=0.4, search=use_search)
                     st.session_state["info_post_kw"] = ikw
-                    st.session_state["info_post_target"] = itarget
                 except Exception as e:
                     st.error(f"원고 생성 실패: {e}")
 
         ipost = st.session_state.get("info_post")
         if ipost:
             pkw = st.session_state.get("info_post_kw", ikw)
-            ptarget = st.session_state.get("info_post_target", itarget)
-            body = ipost["본문"]
-            n = body_len(body)
-            tables = extract_tables(body)
-            blanks = re.findall(r"\[✍️[^\]]*\]", body)
-            cites = len(re.findall(r"\[\d+\]", body))
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("글자수(공백제외)", f"{n:,}", f"목표 {ptarget:,}",
-                      delta_color="normal" if n >= ptarget * 0.9 else "inverse")
-            m2.metric("표", f"{len(tables)}개")
-            m3.metric("출처 표시", f"{cites}곳")
-            m4.metric("직접 확인할 빈칸", f"{len(blanks)}곳")
-
-            def _fix_info(sentences):
-                with st.spinner("근거 없는 부분을 빈칸으로 바꾸는 중..."):
-                    up = (st.session_state["info_prompt"] + f"\n\n[이전 원고]\n{ipost['본문']}\n\n[수정 요청]\n"
-                          "아래 문장들에는 근거 없는 사실이 있어. 그 사실만 [✍️ 직접 확인: 무엇] 빈칸으로 바꾸고, "
-                          "나머지는 그대로 두고 같은 출력 형식으로 전체를 다시 써.\n" + sentences)
-                    st.session_state["info_post"] = write_post(up, ptarget, INFO_PROMPT, kw=pkw)
-                    st.session_state["info_fc"] = fact_check(
-                        st.session_state["info_post"]["본문"], st.session_state.get("info_evidence", ""))
-                st.rerun()
-
-            show_fact_check("info_fc", _fix_info)
+            show_meta(ipost)
+            show_post(ipost, pkw, "info")
+            grounding = (ipost.get("_meta") or {}).get("sources") or []
+            show_polish_button("info_post", evidence_all + (
+                "\n\n[Google 검색 출처]\n" + "\n".join(f"- {g['title']} {g['uri']}" for g in grounding)
+                if grounding else ""), pkw)
 
             with st.form("info_rewrite"):
-                ifb = st.text_input("🔁 이렇게 고쳐줘", placeholder="예: 표를 브랜드별로 나눠줘, 예약 팁을 더 자세히")
+                ifb = st.text_input("🔁 이렇게 고쳐줘", placeholder="예: 비교 정리를 가격 낮은 순으로, Q&A에 주차 질문 추가")
                 if st.form_submit_button("다시 쓰기") and ifb.strip():
                     if demo or not has_ai or not st.session_state.get("info_prompt"):
                         st.warning("AI 키를 넣고 원고를 한 번 만든 뒤에 쓸 수 있어요.")
@@ -1391,9 +1530,9 @@ with tab_info:
                                 up = (st.session_state["info_prompt"] +
                                       f"\n\n[이전 원고]\n{ipost['본문']}\n\n[수정 요청]\n{ifb}\n"
                                       "수정 요청을 반영해 같은 출력 형식으로 전체를 다시 써.")
-                                st.session_state["info_post"] = write_post(up, ptarget, INFO_PROMPT, kw=pkw)
-                                st.session_state["info_fc"] = fact_check(
-                                    st.session_state["info_post"]["본문"], st.session_state.get("info_evidence", ""))
+                                st.session_state["info_post"] = write_post(
+                                    up, st.session_state["info_system"], pkw, temperature=0.4,
+                                    search=st.session_state.get("info_search", False))
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"다시 쓰기 실패: {e}")
@@ -1401,21 +1540,18 @@ with tab_info:
             st.markdown("#### 제목 후보")
             for t in ipost["제목목록"][:5]:
                 st.code(t, language=None)
-
             st.markdown("#### 본문")
-            st.caption("복사 → 스마트에디터에 붙여넣기 → 표 자리(| 로 된 줄)는 아래 '표 미리보기'에서 복사한 표로 바꾸기 → "
-                       "[✍️] 빈칸 채우기 → [🖼️] 자리에 아래 이미지 카드 넣기")
-            st.code(body, language=None, wrap_lines=True)
+            st.caption("복사 → 스마트에디터에 붙여넣기 → [✍️] 빈칸 확인 → [🖼️] 자리에 아래 이미지 카드 넣기 → [1] 같은 번호는 지우기")
+            st.code(ipost["본문"], language=None, wrap_lines=True)
 
+            tables = extract_tables(ipost["본문"])
             if tables:
                 st.markdown("#### 표 미리보기")
-                st.caption("표를 마우스로 드래그해서 복사(Ctrl+C) → 스마트에디터에 붙여넣으면 표로 들어가요. "
-                           "모양이 깨지면 에디터의 '표' 버튼으로 만들고 내용만 옮기세요.")
                 for tb in tables:
                     st.markdown(tb)
 
             st.markdown("#### 이미지 카드 (사진 대신)")
-            card_lines = [l.strip(" -•·") for l in ipost.get("요약카드", "").splitlines() if l.strip(" -•·")]
+            card_lines = [l.strip(" -•·◾") for l in ipost.get("요약카드", "").splitlines() if l.strip(" -•·◾")]
             footer = f"noori_world · {date.today():%Y.%m.%d} 기준"
             title0 = (ipost["제목목록"] or [pkw])[0]
             try:
@@ -1428,32 +1564,39 @@ with tab_info:
                 with c2:
                     st.image(summ, caption="한눈에 요약 카드")
                     st.download_button("⬇️ 요약 카드 PNG", summ, f"{pkw.replace(' ', '_')}_summary.png", "image/png")
-                st.caption("카드 글자는 '요약카드' 내용으로 만들어요. 근거 없는 숫자가 있으면 고친 뒤 다시 만드세요.")
             except Exception as e:
                 st.caption(f"이미지 카드를 만들지 못했어요: {e}")
 
             st.markdown("#### 해시태그")
             st.code(ipost["해시태그"], language=None, wrap_lines=True)
-            if ipost.get("참고자료"):
-                with st.expander("📎 참고한 자료 (본문 [번호]와 연결)"):
-                    st.markdown(ipost["참고자료"])
-                    for i, s_ in enumerate(picked, 1):
-                        st.markdown(f"[{i}] [{s_['제목']}]({s_['링크']})")
 
-            full = (f"[제목 후보]\n" + "\n".join(ipost["제목목록"]) + f"\n\n[본문]\n{body}\n\n"
-                    f"[해시태그]\n{ipost['해시태그']}\n\n[참고자료]\n{ipost.get('참고자료', '')}\n")
+            # 참고 링크: 복사 영역 밖
+            st.markdown("#### 📎 참고한 자료 (본문 복사 영역 밖)")
+            if grounding:
+                st.caption("🌐 Google 검색에서 참고한 페이지")
+                for g in grounding:
+                    st.markdown(f"- [{g['title'] or g['uri']}]({g['uri']})")
+            if picked:
+                st.caption("🔎 네이버 자료 (본문의 [번호]와 연결)")
+                for i, x in enumerate(picked, 1):
+                    st.markdown(f"- [{i}] [{x['제목']}]({x['링크']})")
+            if not grounding and not picked:
+                st.caption("참고한 외부 자료가 없어요.")
+
+            full = (f"[제목 후보]\n" + "\n".join(ipost["제목목록"]) + f"\n\n[본문]\n{ipost['본문']}\n\n"
+                    f"[해시태그]\n{ipost['해시태그']}\n")
             st.download_button("⬇️ 원고 .txt 저장", full.encode("utf-8"),
                                f"{pkw.replace(' ', '_')}_info_{datetime.now():%m%d_%H%M}.txt", key="info_dl")
         else:
-            st.info("① 키워드 넣기 → ② '자료 모으기' → ③ 쓸 자료 고르기 → ④ 내가 확인한 정보 적기 → ⑤ '정보성 원고 만들기'")
+            st.info("① 키워드 → ② (Gemini면) Google 검색 켜기 / 네이버 자료 모으기 → ③ 내가 확인한 정보 → ④ '정보성 원고 만들기'")
 
 # ─────────────────────────── TAB 3 ───────────────────────────
 with tab3:
     st.markdown("""
 ### 이 프로그램을 쓰는 순서
-1. **주제 발굴** 탭에서 지역·시즌 넣고 → S·A등급 키워드 고르기
+1. **주제 발굴** 탭에서 지역·시즌 넣고 → S·A등급 키워드 고르기 (다녀온 곳은 2번 탭, 가격·예약·모음 정리는 3번 탭)
 2. 실제로 그 가게에 가서 사진 찍고, 폰 메모장에 느낀 점 막 적기
-3. **원고 작성** 탭에 메모 붙여넣고 초안 받기
+3. **방문 후기** 탭에 사진·메모를 넣고 초안 받기 → **✨ 검수 및 다듬기**로 지어낸 내용 정리
 4. 스마트에디터에 붙여넣고 **빈칸 채우기 + 내 말투로 30% 이상 고치기** + 직접 찍은 사진 넣기
 5. 발행
 
