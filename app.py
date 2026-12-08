@@ -1068,10 +1068,18 @@ with tab1:
 
             df = pd.DataFrame(raw).drop_duplicates("키워드")
             if only_related and not df.empty:
-                tokens = {t for s in seeds for t in re.split(r"\s+", s) if len(t) >= 2}
-                tokens |= {s.replace(" ", "") for s in seeds}
-                mask = df["키워드"].apply(lambda k: any(t in k.replace(" ", "") or t in k for t in tokens))
-                df = df[mask]
+                # '맛집·카페·추천' 같은 흔한 단어만 겹치는 키워드(예: 여의도맛집)는 빼고,
+                # 지역명이나 메뉴명처럼 핵심 단어가 들어간 키워드만 남겨요.
+                GENERIC = {"맛집", "카페", "추천", "후기", "가격", "메뉴", "예약", "주차", "웨이팅",
+                           "포장", "배달", "근처", "주변", "데이트", "모임", "디저트", "브런치"}
+                core = {t for s_ in seeds for t in re.split(r"\s+", s_) if len(t) >= 2 and t not in GENERIC}
+                reg = region.replace(" ", "")
+                def _keep(k):
+                    k2 = k.replace(" ", "")
+                    if reg and category == "맛집·카페":
+                        return reg in k2
+                    return any(t in k2 for t in core) if core else True
+                df = df[df["키워드"].apply(_keep)]
             if has_searchad or demo:
                 df = df[df["월간검색량"] >= min_vol]
             df = df.sort_values("월간검색량", ascending=False).head(40).reset_index(drop=True)
@@ -1085,11 +1093,18 @@ with tab1:
                 docs = df.get("_docs", pd.Series([None] * len(df))).tolist()
                 growth = dict(zip(df["키워드"], df.get("_growth", [None] * len(df))))
             elif has_naver:
+                doc_err = None
                 for i, kw in enumerate(df["키워드"]):
                     try:
                         docs.append(blog_search(kw, nv_id, nv_sec, 1, nv_kind)["total"])
-                    except Exception:
+                    except Exception as e:
                         docs.append(None)
+                        doc_err = doc_err or e
+                if doc_err is not None:
+                    code = getattr(getattr(doc_err, "response", None), "status_code", "")
+                    st.error(f"블로그 문서수를 못 가져왔어요 ({code}). 사이드바 '🔑 네이버 검색·데이터랩'에서 "
+                             "'키를 어디서 받았나요?'가 키 발급처와 맞는지, Client ID·Secret이 정확한지 확인하세요. "
+                             f"지금 설정: {'NAVER API HUB' if nv_kind == 'hub' else '네이버 개발자센터(예전 키)'}")
                     prog.progress(35 + int(40 * (i + 1) / len(df)), f"문서수 확인 중... {kw}")
                 prog.progress(80, "최근 상승률 계산 중...")
                 try:
