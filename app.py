@@ -131,13 +131,30 @@ def searchad_related(hints: tuple, customer_id: str, access: str, secret_key: st
     return rows
 
 
+# 네이버 검색·데이터랩 키는 2026년 7월 말부터 'NAVER API HUB'(네이버 클라우드)에서 새로 발급돼요.
+# 그 전에 개발자센터에서 받은 키도 당분간 쓸 수 있어서 둘 다 지원합니다.
+NAVER_ENDPOINTS = {
+    "hub": {"blog": "https://naverapihub.apigw.ntruss.com/search/v1/blog",
+            "trend": "https://naverapihub.apigw.ntruss.com/search-trend/v1/search",
+            "id": "X-NCP-APIGW-API-KEY-ID", "secret": "X-NCP-APIGW-API-KEY"},
+    "legacy": {"blog": "https://openapi.naver.com/v1/search/blog.json",
+               "trend": "https://openapi.naver.com/v1/datalab/search",
+               "id": "X-Naver-Client-Id", "secret": "X-Naver-Client-Secret"},
+}
+
+
+def naver_headers(kind: str, cid: str, csec: str) -> dict:
+    ep = NAVER_ENDPOINTS[kind]
+    return {ep["id"]: cid, ep["secret"]: csec}
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def blog_search(query: str, cid: str, csec: str, display: int = 10) -> dict:
+def blog_search(query: str, cid: str, csec: str, display: int = 10, kind: str = "hub") -> dict:
     """네이버 블로그 검색: 전체 문서수 + 상위 글 제목"""
     r = requests.get(
-        "https://openapi.naver.com/v1/search/blog.json",
+        NAVER_ENDPOINTS[kind]["blog"],
         params={"query": query, "display": display, "sort": "sim"},
-        headers={"X-Naver-Client-Id": cid, "X-Naver-Client-Secret": csec},
+        headers=naver_headers(kind, cid, csec),
         timeout=10,
     )
     r.raise_for_status()
@@ -151,7 +168,7 @@ def blog_search(query: str, cid: str, csec: str, display: int = 10) -> dict:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def datalab_growth(keywords: tuple, cid: str, csec: str) -> dict:
+def datalab_growth(keywords: tuple, cid: str, csec: str, kind: str = "hub") -> dict:
     """네이버 데이터랩: 최근 7일 평균 ÷ 그 이전 28일 평균 = 상승률"""
     end = date.today() - timedelta(days=1)
     start = end - timedelta(days=34)
@@ -163,9 +180,8 @@ def datalab_growth(keywords: tuple, cid: str, csec: str) -> dict:
             "keywordGroups": [{"groupName": k, "keywords": [k]} for k in chunk],
         }
         r = requests.post(
-            "https://openapi.naver.com/v1/datalab/search",
-            headers={"X-Naver-Client-Id": cid, "X-Naver-Client-Secret": csec,
-                     "Content-Type": "application/json"},
+            NAVER_ENDPOINTS[kind]["trend"],
+            headers={**naver_headers(kind, cid, csec), "Content-Type": "application/json"},
             data=json.dumps(body), timeout=15,
         )
         r.raise_for_status()
@@ -429,7 +445,12 @@ with st.sidebar:
         sa_cid = st.text_input("CUSTOMER_ID", secret("SEARCHAD_CUSTOMER_ID"))
         sa_acc = st.text_input("액세스라이선스", secret("SEARCHAD_ACCESS_LICENSE"), type="password")
         sa_sec = st.text_input("비밀키", secret("SEARCHAD_SECRET_KEY"), type="password")
-    with st.expander("🔑 네이버 개발자센터 (문서수·트렌드)", expanded=False):
+    with st.expander("🔑 네이버 검색·데이터랩 (문서수·트렌드)", expanded=False):
+        kind_label = st.radio(
+            "키를 어디서 받았나요?", ["NAVER API HUB (네이버 클라우드)", "네이버 개발자센터 (예전 키)"],
+            index=0 if secret("NAVER_API_TYPE", "hub") == "hub" else 1,
+            help="2026년 7월 말 이후 새로 받은 키는 NAVER API HUB예요.")
+        nv_kind = "hub" if kind_label.startswith("NAVER API HUB") else "legacy"
         nv_id = st.text_input("Client ID", secret("NAVER_CLIENT_ID"))
         nv_sec = st.text_input("Client Secret", secret("NAVER_CLIENT_SECRET"), type="password")
     with st.expander("🤖 AI 글쓰기", expanded=False):
@@ -450,7 +471,7 @@ with st.sidebar:
     st.divider()
     st.caption("연결 상태")
     st.write(("🟢" if has_searchad else "⚪") + " 검색량(검색광고)")
-    st.write(("🟢" if has_naver else "⚪") + " 문서수·트렌드(개발자센터)")
+    st.write(("🟢" if has_naver else "⚪") + " 문서수·트렌드(네이버 검색)")
     st.write(("🟢" if has_ai else "⚪") + " AI 원고")
     demo = st.toggle("데모 모드 (가짜 데이터)", value=not (has_searchad or has_ai))
     if demo:
@@ -549,13 +570,13 @@ with tab1:
             elif has_naver:
                 for i, kw in enumerate(df["키워드"]):
                     try:
-                        docs.append(blog_search(kw, nv_id, nv_sec, 1)["total"])
+                        docs.append(blog_search(kw, nv_id, nv_sec, 1, nv_kind)["total"])
                     except Exception:
                         docs.append(None)
                     prog.progress(35 + int(40 * (i + 1) / len(df)), f"문서수 확인 중... {kw}")
                 prog.progress(80, "최근 상승률 계산 중...")
                 try:
-                    growth = datalab_growth(tuple(df["키워드"].head(20)), nv_id, nv_sec)
+                    growth = datalab_growth(tuple(df["키워드"].head(20)), nv_id, nv_sec, nv_kind)
                 except Exception as e:
                     st.caption(f"데이터랩 상승률 생략: {e}")
             else:
@@ -668,7 +689,7 @@ with tab2:
         competitors = []
         if kw and has_naver and not demo:
             try:
-                competitors = blog_search(kw, nv_id, nv_sec, 10)["items"]
+                competitors = blog_search(kw, nv_id, nv_sec, 10, nv_kind)["items"]
             except Exception:
                 competitors = []
         if competitors:
