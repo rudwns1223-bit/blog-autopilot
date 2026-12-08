@@ -1,0 +1,774 @@
+"""
+블로그 오토파일럿 — 네이버 블로그 황금 키워드 발굴 + 원고 초안 생성기
+------------------------------------------------------------------
+1) 주제 발굴 : 시드 키워드 → 연관 키워드(검색광고 API) → 블로그 문서수(검색 API)
+               → 최근 상승률(데이터랩) → 점수화해서 "지금 쓰면 노출되기 쉬운" 키워드 추천
+2) 원고 작성 : 선택한 키워드 + 내 경험 메모 → 네이버 블로그용 원고 초안(제목 5개·본문·해시태그)
+3) 품질 검사 : 글자수 / 키워드 반복 / AI 말투 / 직접 채울 빈칸 체크
+
+API 키가 하나도 없어도 '데모 모드'로 화면과 흐름을 먼저 확인할 수 있습니다.
+"""
+
+import base64
+import hashlib
+import hmac
+import html
+import json
+import math
+import re
+import time
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, timedelta
+
+import pandas as pd
+import requests
+import streamlit as st
+
+st.set_page_config(page_title="블로그 오토파일럿", page_icon="📝", layout="wide")
+
+# ════════════════════════════════════════════════════════════════
+# 0. 설정값 · 시즌 시드
+# ════════════════════════════════════════════════════════════════
+
+GROQ_MODELS = [
+    "openai/gpt-oss-120b",
+    "llama-3.3-70b-versatile",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+]
+CLAUDE_MODELS = ["claude-sonnet-5-5", "claude-haiku-5-5"]
+
+# 월별 맛집·카페 시즌 시드 (지역명을 넣으면 '지역+시드'로 조합됩니다)
+FOOD_SEASON_SEEDS = {
+    1: ["방어회", "굴국밥", "신년 모임", "설날 선물", "딸기 디저트", "곰탕"],
+    2: ["딸기뷔페", "발렌타인 디저트", "졸업식 외식", "샤브샤브", "꼬막비빔밥", "주꾸미"],
+    3: ["주꾸미", "도다리쑥국", "봄 브런치", "벚꽃 카페", "입학 외식", "냉이"],
+    4: ["벚꽃 맛집", "피크닉 도시락", "봄나들이 카페", "멍게", "루프탑 카페", "브런치"],
+    5: ["어버이날 외식", "가정의달 한정식", "루프탑", "야장", "애플망고 빙수", "테라스 카페"],
+    6: ["빙수", "냉면", "콩국수", "물회", "야장 맛집", "수박 주스"],
+    7: ["삼계탕", "복날", "냉면", "물회", "빙수", "장어"],
+    8: ["보양식", "장어", "냉모밀", "휴가 맛집", "빙수", "막국수"],
+    9: ["전어", "대하", "추석 선물", "꽃게", "가을 카페", "송편"],
+    10: ["대하구이", "꽃게찜", "단풍 카페", "할로윈 디저트", "새우", "가을 브런치"],
+    11: ["방어", "굴보쌈", "과메기", "빼빼로", "수능 끝 맛집", "어묵탕"],
+    12: ["방어회", "크리스마스 케이크", "연말 모임", "딸기 디저트", "굴찜", "송년회"],
+}
+
+CATEGORY_SEEDS = {
+    "맛집·카페": None,  # 월별 시즌 시드 사용
+    "여행·나들이": ["국내여행", "당일치기", "가볼만한곳", "축제", "캠핑", "호캉스"],
+    "생활정보·꿀팁": ["연말정산", "대청소", "다이어트 식단", "살림템", "절약", "정부지원금"],
+}
+
+AI_TONE_PATTERNS = [
+    "알아보겠습니다", "알아볼까요", "살펴보겠습니다", "살펴볼까요", "결론적으로", "요약하자면",
+    "마무리하며", "도움이 되셨길", "도움이 되었으면", "것이 중요합니다", "다양한", "완벽한",
+    "최고의 선택", "놓치지 마세요", "에 대해 이야기", "이번 포스팅에서는", "오늘은 .{1,20}에 대해",
+    "만족스러운 경험", "잊지 못할", "특별한 경험", "강력 추천합니다",
+]
+
+
+class EmptyResult(Exception):
+    pass
+
+
+def secret(name: str, default: str = "") -> str:
+    try:
+        return st.secrets.get(name, default)
+    except Exception:
+        return default
+
+
+# ════════════════════════════════════════════════════════════════
+# 1. 외부 API
+# ════════════════════════════════════════════════════════════════
+
+def _num(v) -> int:
+    """검색광고 API는 검색량이 적으면 '< 10' 문자열을 줍니다."""
+    if isinstance(v, (int, float)):
+        return int(v)
+    s = str(v).replace(",", "").strip()
+    if s.startswith("<"):
+        return 5
+    try:
+        return int(float(s))
+    except ValueError:
+        return 0
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def searchad_related(hints: tuple, customer_id: str, access: str, secret_key: str) -> list:
+    """네이버 검색광고 키워드도구: 연관 키워드 + 월간 검색량 + 광고 경쟁도"""
+    uri = "/keywordstool"
+    rows = []
+    for i in range(0, len(hints), 5):  # 한 번에 시드 5개까지
+        chunk = [h.replace(" ", "") for h in hints[i:i + 5] if h.strip()]
+        if not chunk:
+            continue
+        ts = str(int(time.time() * 1000))
+        msg = f"{ts}.GET.{uri}"
+        sig = base64.b64encode(
+            hmac.new(secret_key.encode(), msg.encode(), hashlib.sha256).digest()
+        ).decode()
+        headers = {
+            "X-Timestamp": ts, "X-API-KEY": access,
+            "X-Customer": str(customer_id), "X-Signature": sig,
+        }
+        r = requests.get(
+            "https://api.searchad.naver.com" + uri,
+            params={"hintKeywords": ",".join(chunk), "showDetail": "1"},
+            headers=headers, timeout=15,
+        )
+        r.raise_for_status()
+        for k in r.json().get("keywordList", []):
+            pc, mo = _num(k.get("monthlyPcQcCnt")), _num(k.get("monthlyMobileQcCnt"))
+            rows.append({
+                "키워드": k.get("relKeyword", ""),
+                "PC": pc, "모바일": mo, "월간검색량": pc + mo,
+                "광고경쟁도": k.get("compIdx", "-"),
+            })
+        time.sleep(0.3)
+    return rows
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def blog_search(query: str, cid: str, csec: str, display: int = 10) -> dict:
+    """네이버 블로그 검색: 전체 문서수 + 상위 글 제목"""
+    r = requests.get(
+        "https://openapi.naver.com/v1/search/blog.json",
+        params={"query": query, "display": display, "sort": "sim"},
+        headers={"X-Naver-Client-Id": cid, "X-Naver-Client-Secret": csec},
+        timeout=10,
+    )
+    r.raise_for_status()
+    j = r.json()
+    clean = lambda s: html.unescape(re.sub(r"<[^>]+>", "", s or ""))
+    return {
+        "total": j.get("total", 0),
+        "items": [{"title": clean(it.get("title")), "link": it.get("link"),
+                   "date": it.get("postdate", "")} for it in j.get("items", [])],
+    }
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def datalab_growth(keywords: tuple, cid: str, csec: str) -> dict:
+    """네이버 데이터랩: 최근 7일 평균 ÷ 그 이전 28일 평균 = 상승률"""
+    end = date.today() - timedelta(days=1)
+    start = end - timedelta(days=34)
+    out = {}
+    for i in range(0, len(keywords), 5):  # 한 번에 키워드 그룹 5개까지
+        chunk = keywords[i:i + 5]
+        body = {
+            "startDate": start.isoformat(), "endDate": end.isoformat(), "timeUnit": "date",
+            "keywordGroups": [{"groupName": k, "keywords": [k]} for k in chunk],
+        }
+        r = requests.post(
+            "https://openapi.naver.com/v1/datalab/search",
+            headers={"X-Naver-Client-Id": cid, "X-Naver-Client-Secret": csec,
+                     "Content-Type": "application/json"},
+            data=json.dumps(body), timeout=15,
+        )
+        r.raise_for_status()
+        for res in r.json().get("results", []):
+            ratios = [d["ratio"] for d in res.get("data", [])]
+            if len(ratios) < 10:
+                out[res["title"]] = None
+                continue
+            recent = sum(ratios[-7:]) / 7
+            prev = sum(ratios[:-7]) / max(len(ratios[:-7]), 1)
+            out[res["title"]] = round(recent / prev, 2) if prev > 0 else None
+        time.sleep(0.2)
+    return out
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def google_trends_kr() -> list:
+    """구글 트렌드 '지금 뜨는 검색어' (한국) RSS"""
+    r = requests.get("https://trends.google.com/trending/rss?geo=KR", timeout=10)
+    r.raise_for_status()
+    ns = {"ht": "https://trends.google.com/trending/rss"}
+    root = ET.fromstring(r.content)
+    out = []
+    for item in root.iter("item"):
+        news = item.find("ht:news_item", ns)
+        out.append({
+            "키워드": item.findtext("title", ""),
+            "검색량": item.findtext("ht:approx_traffic", "", ns),
+            "관련 뉴스": news.findtext("ht:news_item_title", "", ns) if news is not None else "",
+        })
+    return out
+
+
+def call_llm(provider: str, model: str, api_key: str, system: str, user: str,
+             temperature: float = 0.8, max_tokens: int = 6000) -> str:
+    if provider == "Groq":
+        body = {
+            "model": model, "temperature": temperature, "max_completion_tokens": max_tokens,
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
+        }
+        if model.startswith("openai/gpt-oss"):
+            body["reasoning_effort"] = "medium"
+        r = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=body, timeout=120,
+        )
+        if r.status_code >= 400:
+            raise RuntimeError(f"Groq 오류 {r.status_code}: {r.text[:300]}")
+        return r.json()["choices"][0]["message"]["content"] or ""
+    # Claude
+    r = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        headers={"x-api-key": api_key, "anthropic-version": "2023-06-01",
+                 "content-type": "application/json"},
+        json={"model": model, "max_tokens": max_tokens, "temperature": temperature,
+              "system": system, "messages": [{"role": "user", "content": user}]},
+        timeout=120,
+    )
+    if r.status_code >= 400:
+        raise RuntimeError(f"Claude 오류 {r.status_code}: {r.text[:300]}")
+    return "".join(b.get("text", "") for b in r.json().get("content", []))
+
+
+# ════════════════════════════════════════════════════════════════
+# 2. 점수 계산
+# ════════════════════════════════════════════════════════════════
+
+def score_row(vol: int, docs, growth) -> tuple:
+    """100점 만점: 검색량 40 + 경쟁 낮음 40 + 상승세 20"""
+    v = min(math.log10(max(vol, 1)) / 5, 1) * 40  # 10만 이상이면 만점
+    if docs is None or vol == 0:
+        c = 12
+        ratio = None
+    else:
+        ratio = docs / vol
+        c = 40 if ratio < 0.5 else 32 if ratio < 1 else 24 if ratio < 3 else 14 if ratio < 10 else 5
+    g = 10 if growth is None else max(0, min((growth - 0.9) * 40, 20))
+    total = round(v + c + g)
+    grade = "S" if total >= 75 else "A" if total >= 62 else "B" if total >= 48 else "C"
+    return total, grade, (round(ratio, 2) if ratio is not None else None)
+
+
+# ════════════════════════════════════════════════════════════════
+# 3. 데모 데이터 (API 키 없이 흐름 확인용)
+# ════════════════════════════════════════════════════════════════
+
+def demo_keywords(seeds: list) -> list:
+    import random
+    rnd = random.Random("|".join(seeds))
+    tails = ["", " 맛집", " 추천", " 가격", " 후기", " 웨이팅", " 예약", " 주차", " 메뉴", " 포장"]
+    rows = []
+    for s in seeds:
+        for t in tails:
+            kw = (s + t).strip()
+            vol = int(rnd.lognormvariate(8.3, 1.2))
+            pc = int(vol * rnd.uniform(0.1, 0.3))
+            rows.append({"키워드": kw, "PC": pc, "모바일": vol - pc, "월간검색량": vol,
+                         "광고경쟁도": rnd.choice(["낮음", "중간", "높음"]),
+                         "_docs": int(vol * rnd.uniform(0.2, 12)),
+                         "_growth": round(rnd.uniform(0.7, 1.9), 2)})
+    return rows
+
+
+DEMO_TRENDS = [
+    {"키워드": "크리스마스 케이크 예약", "검색량": "20,000+", "관련 뉴스": "(데모) 호텔 케이크 사전예약 시작"},
+    {"키워드": "방어회 제철", "검색량": "10,000+", "관련 뉴스": "(데모) 대방어 시세 상승"},
+    {"키워드": "첫눈", "검색량": "50,000+", "관련 뉴스": "(데모) 서울 첫눈 관측"},
+    {"키워드": "연말정산 미리보기", "검색량": "20,000+", "관련 뉴스": "(데모) 연말정산 미리보기 서비스 오픈"},
+]
+
+
+def demo_post(kw: str) -> str:
+    return f"""===제목===
+1. {kw} 다녀왔어요, 웨이팅 30분 해도 괜찮았던 이유
+2. {kw} 솔직 후기｜메뉴·가격·주차 한 번에 정리
+3. {kw} 처음 가는 분들 이것만 알고 가세요
+4. {kw} 두 명이서 4만 원대로 배부르게 먹은 후기
+5. {kw} 재방문 의사 있는지 솔직하게 말해볼게요
+===본문===
+(데모 모드 예시 원고입니다. AI 키를 넣으면 실제 원고가 만들어져요.)
+
+{kw} 찾다가 동네 친구 추천으로 다녀왔어요.
+결론부터 말하면 [✍️ 직접 채우기: 한 줄 총평]이었어요.
+
+[📷 사진: 가게 외관 정면]
+
+▶ 위치랑 가는 길
+[✍️ 직접 확인: 주소 / 가까운 역 / 도보 몇 분]
+골목 안쪽이라 처음엔 조금 헤맸어요.
+
+[📷 사진: 입구 간판]
+
+▶ 메뉴랑 가격
+[✍️ 직접 확인: 대표 메뉴 + 가격]
+
+[📷 사진: 메뉴판]
+
+▶ 직접 먹어본 맛
+[✍️ 직접 채우기: 첫입 느낌, 식감, 양]
+
+[📷 사진: 대표 메뉴 클로즈업]
+
+▶ 방문 전에 알아두면 좋은 점
+- 웨이팅: [✍️ 직접 확인]
+- 주차: [✍️ 직접 확인]
+
+📍 방문 정보 요약
+- 주소: [✍️ 직접 확인]
+- 영업시간: [✍️ 직접 확인]
+- 주차: [✍️ 직접 확인]
+===해시태그===
+#{kw.replace(' ', '')} #맛집추천 #내돈내산 #솔직후기 #데이트맛집 #연말모임 #맛집탐방 #먹스타그램 #주말나들이 #맛집리뷰
+===차별화포인트===
+- 상위 글들이 메뉴 사진 위주라서, 웨이팅·주차 같은 실용 정보를 앞에 배치
+- 2인 기준 실제 결제 금액을 넣으면 클릭률이 올라가요"""
+
+
+# ════════════════════════════════════════════════════════════════
+# 4. 원고 프롬프트 · 파싱 · 품질검사
+# ════════════════════════════════════════════════════════════════
+
+POST_TYPES = {
+    "맛집 방문 후기": "직접 방문한 식당 후기. 위치→분위기→메뉴·가격→맛 평가→팁→방문정보 요약 흐름.",
+    "카페 방문 후기": "직접 방문한 카페 후기. 분위기·좌석·콘센트·디저트·음료·사진 스팟 중심.",
+    "지역 맛집 모음(리스트형)": "한 지역의 여러 가게를 3~5곳 소개하는 리스트형. 가게마다 한 줄 요약+추천 메뉴+가격대.",
+    "시즌 정보 정리형": "제철 음식·시즌 이벤트 정보 정리(예: 크리스마스 케이크 예약 정리). 표처럼 정리된 정보 + 내 의견.",
+}
+
+SYSTEM_PROMPT = """너는 방문자 수가 많은 한국 네이버 맛집 블로거야. 네이버 검색에 잘 노출되면서도 사람이 직접 쓴 것처럼 자연스러운 원고 초안을 쓴다.
+
+[절대 규칙]
+1. 사실을 지어내지 마. 가격·영업시간·주소·맛 평가·웨이팅 같은 정보는 '내 메모'에 있는 것만 쓴다.
+   메모에 없는 정보가 필요한 자리는 [✍️ 직접 확인: 무엇] 또는 [✍️ 직접 채우기: 무엇] 형태로 빈칸을 남긴다.
+2. 사진이 들어갈 자리를 [📷 사진: 무엇을 찍은 사진] 형태로 지정된 장수만큼 표시한다.
+3. 말투는 "~했어요, ~더라고요, ~거든요" 같은 친근한 구어체. 한 문단은 1~3줄로 짧게. 이모지는 소제목에만 최소한으로.
+4. 아래 표현은 AI 티가 나니 쓰지 마: 알아보겠습니다, 살펴볼까요, 결론적으로, 요약하자면, 마무리하며, 도움이 되셨길, ~것이 중요합니다, 다양한, 완벽한, 최고의 선택, 놓치지 마세요, 특별한 경험, 잊지 못할, 이번 포스팅에서는.
+5. 메인 키워드는 첫 문단에 1번, 본문 전체에 자연스럽게 3~5번만. 억지 반복 금지.
+6. 첫 3줄 안에 독자가 가장 궁금해할 결론(총평/가격대/웨이팅 등)을 먼저 말한다.
+7. 소제목은 ▶ 로 시작하고 4~6개. 본문은 공백 제외 1,500~2,200자.
+8. 마지막에 '📍 방문 정보 요약'(주소/영업시간/주차/대표메뉴 가격) 블록을 넣는다(맛집·카페 글일 때).
+9. 상위 노출 경쟁 글 제목을 참고해, 그들과 겹치지 않는 관점이나 정보를 넣는다.
+
+[출력 형식] 아래 구분자를 그대로 쓰고 다른 말은 붙이지 마.
+===제목===
+1. (메인 키워드를 앞쪽에 둔 25~35자 제목, 과장·낚시 금지)
+2.
+3.
+4.
+5.
+===본문===
+(본문)
+===해시태그===
+(#으로 시작하는 해시태그 10개, 한 줄)
+===차별화포인트===
+- (경쟁 글 대비 이 글이 다른 점 2~3개)"""
+
+
+def build_user_prompt(kw, sub_kws, post_type, info, memo, photos, competitors):
+    comp = "\n".join(f"- {c['title']}" for c in competitors[:10]) or "- (없음)"
+    info_lines = "\n".join(f"- {k}: {v}" for k, v in info.items() if v.strip()) or "- (입력 없음)"
+    return f"""메인 키워드: {kw}
+보조 키워드(가능하면 1~2개 자연스럽게): {', '.join(sub_kws) if sub_kws else '없음'}
+글 유형: {post_type} — {POST_TYPES[post_type]}
+사진 장수: {photos}장
+
+[가게/주제 기본 정보]
+{info_lines}
+
+[내 메모 — 실제 경험. 이 내용만 사실로 사용]
+{memo.strip() or '(메모 없음 → 경험 부분은 모두 [✍️ 직접 채우기] 빈칸으로)'}
+
+[현재 네이버 상위 노출 글 제목]
+{comp}
+
+위 규칙대로 원고 초안을 써줘."""
+
+
+def parse_post(text: str) -> dict:
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)  # 추론형 모델 대비
+    parts = {"제목": "", "본문": "", "해시태그": "", "차별화포인트": ""}
+    pattern = r"===\s*(제목|본문|해시태그|차별화포인트)\s*==="
+    pieces = re.split(pattern, text)
+    for i in range(1, len(pieces) - 1, 2):
+        parts[pieces[i]] = pieces[i + 1].strip()
+    if not parts["본문"]:
+        parts["본문"] = text.strip()
+    titles = [re.sub(r"^\s*\d+[.)]\s*", "", t).strip()
+              for t in parts["제목"].splitlines() if t.strip()]
+    parts["제목목록"] = titles
+    return parts
+
+
+def quality_check(body: str, kw: str, photos: int) -> dict:
+    no_space = re.sub(r"\s", "", body)
+    kw_count = body.count(kw) if kw else 0
+    tone_hits = []
+    for p in AI_TONE_PATTERNS:
+        for m in re.finditer(p, body):
+            tone_hits.append(m.group(0))
+    blanks = re.findall(r"\[✍️[^\]]*\]", body)
+    photo_marks = re.findall(r"\[📷[^\]]*\]", body)
+    return {
+        "글자수(공백제외)": len(no_space),
+        "키워드 반복": kw_count,
+        "AI 말투": tone_hits,
+        "직접 채울 빈칸": blanks,
+        "사진 표시": len(photo_marks),
+        "사진 목표": photos,
+    }
+
+
+# ════════════════════════════════════════════════════════════════
+# 5. 사이드바 — 키 설정
+# ════════════════════════════════════════════════════════════════
+
+with st.sidebar:
+    st.header("⚙️ 설정")
+    with st.expander("🔑 네이버 검색광고 API (검색량)", expanded=False):
+        sa_cid = st.text_input("CUSTOMER_ID", secret("SEARCHAD_CUSTOMER_ID"))
+        sa_acc = st.text_input("액세스라이선스", secret("SEARCHAD_ACCESS_LICENSE"), type="password")
+        sa_sec = st.text_input("비밀키", secret("SEARCHAD_SECRET_KEY"), type="password")
+    with st.expander("🔑 네이버 개발자센터 (문서수·트렌드)", expanded=False):
+        nv_id = st.text_input("Client ID", secret("NAVER_CLIENT_ID"))
+        nv_sec = st.text_input("Client Secret", secret("NAVER_CLIENT_SECRET"), type="password")
+    with st.expander("🤖 AI 글쓰기", expanded=False):
+        provider = st.radio("AI 서비스", ["Groq", "Claude"], horizontal=True)
+        if provider == "Groq":
+            ai_key = st.text_input("Groq API Key", secret("GROQ_API_KEY"), type="password")
+            model = st.selectbox("모델", GROQ_MODELS + ["직접 입력"])
+        else:
+            ai_key = st.text_input("Anthropic API Key", secret("ANTHROPIC_API_KEY"), type="password")
+            model = st.selectbox("모델", CLAUDE_MODELS + ["직접 입력"])
+        if model == "직접 입력":
+            model = st.text_input("모델 ID")
+
+    has_searchad = all([sa_cid, sa_acc, sa_sec])
+    has_naver = all([nv_id, nv_sec])
+    has_ai = bool(ai_key)
+
+    st.divider()
+    st.caption("연결 상태")
+    st.write(("🟢" if has_searchad else "⚪") + " 검색량(검색광고)")
+    st.write(("🟢" if has_naver else "⚪") + " 문서수·트렌드(개발자센터)")
+    st.write(("🟢" if has_ai else "⚪") + " AI 원고")
+    demo = st.toggle("데모 모드 (가짜 데이터)", value=not (has_searchad or has_ai))
+    if demo:
+        st.info("데모 모드: 화면 흐름만 확인용이에요. 숫자는 실제 값이 아닙니다.")
+
+
+# ════════════════════════════════════════════════════════════════
+# 6. 메인 화면
+# ════════════════════════════════════════════════════════════════
+
+st.title("📝 블로그 오토파일럿")
+st.caption("검색은 많고 경쟁은 적은 키워드를 찾고 → 내 경험을 넣어 네이버용 원고 초안까지")
+
+tab1, tab2, tab3 = st.tabs(["🔥 1. 주제 발굴", "✍️ 2. 원고 작성", "📌 운영 가이드"])
+
+# ─────────────────────────── TAB 1 ───────────────────────────
+with tab1:
+    c1, c2, c3 = st.columns([1.2, 1, 1.4])
+    with c1:
+        category = st.selectbox("블로그 카테고리", list(CATEGORY_SEEDS.keys()))
+        month = st.selectbox("시즌(월)", list(range(1, 13)), index=date.today().month - 1,
+                             format_func=lambda m: f"{m}월")
+    with c2:
+        region = st.text_input("지역 (선택)", placeholder="예: 성수, 강남, 일산")
+        min_vol = st.number_input("최소 월간 검색량", 0, 1_000_000, 1000, step=500)
+    with c3:
+        sig = (category, month, region)
+        if st.session_state.get("seed_sig") != sig:
+            st.session_state["seed_sig"] = sig
+            st.session_state.pop("seed_override", None)
+        base = FOOD_SEASON_SEEDS[month] if category == "맛집·카페" else CATEGORY_SEEDS[category]
+        default_seeds = [f"{region} {s}" if region and category == "맛집·카페" else s for s in base]
+        if region and category == "맛집·카페":
+            default_seeds = [f"{region} 맛집", f"{region} 카페"] + default_seeds[:4]
+        seed_text = st.text_area("시드 키워드 (쉼표로 구분, 최대 15개)",
+                                 ", ".join(st.session_state.get("seed_override", default_seeds)),
+                                 height=100)
+    seeds = [s.strip() for s in seed_text.split(",") if s.strip()][:15]
+
+    b1, b2, b3 = st.columns([1, 1, 2])
+    with b1:
+        run = st.button("🔍 황금 키워드 찾기", type="primary", width="stretch")
+    with b2:
+        ai_seed = st.button("🤖 AI로 시드 추천받기", width="stretch",
+                            disabled=not (has_ai and not demo))
+    with b3:
+        only_related = st.checkbox("시드 단어가 들어간 키워드만 보기 (주제 이탈 방지)", value=True)
+
+    if ai_seed:
+        with st.spinner("시즌 시드 키워드 고르는 중..."):
+            try:
+                txt = call_llm(
+                    provider, model, ai_key,
+                    "너는 네이버 키워드 분석가야. 쉼표로 구분된 키워드만 출력해.",
+                    f"{month}월에 네이버에서 검색이 늘어나는 '{category}' 블로그 주제 키워드 12개를 "
+                    f"골라줘.{' 지역은 ' + region + ' 기준으로 조합해줘.' if region else ''} "
+                    "2~3어절 이내의 실제 사람들이 검색할 법한 표현으로, 쉼표로만 구분해서.",
+                    temperature=0.6, max_tokens=1500,
+                )
+                txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S)
+                new = [s.strip(" .#\n") for s in re.split(r"[,\n]", txt) if s.strip(" .#\n")]
+                st.session_state["seed_override"] = new[:15]
+                st.rerun()
+            except Exception as e:
+                st.error(f"AI 시드 추천 실패: {e}")
+
+    if run:
+        prog = st.progress(0, "연관 키워드 수집 중...")
+        try:
+            if demo:
+                raw = demo_keywords(seeds)
+            elif has_searchad:
+                raw = searchad_related(tuple(seeds), sa_cid, sa_acc, sa_sec)
+            else:
+                st.warning("검색광고 API 키가 없어서 시드 키워드만 분석해요. 연관 키워드 확장은 키를 넣으면 됩니다.")
+                raw = [{"키워드": s, "PC": 0, "모바일": 0, "월간검색량": 0, "광고경쟁도": "-"} for s in seeds]
+
+            df = pd.DataFrame(raw).drop_duplicates("키워드")
+            if only_related and not df.empty:
+                tokens = {t for s in seeds for t in re.split(r"\s+", s) if len(t) >= 2}
+                tokens |= {s.replace(" ", "") for s in seeds}
+                mask = df["키워드"].apply(lambda k: any(t in k.replace(" ", "") or t in k for t in tokens))
+                df = df[mask]
+            if has_searchad or demo:
+                df = df[df["월간검색량"] >= min_vol]
+            df = df.sort_values("월간검색량", ascending=False).head(40).reset_index(drop=True)
+
+            if df.empty:
+                raise EmptyResult("조건에 맞는 키워드가 없어요. 최소 검색량을 낮추거나 시드를 바꿔보세요.")
+
+            prog.progress(35, "블로그 문서수 확인 중...")
+            docs, growth = [], {}
+            if demo:
+                docs = df.get("_docs", pd.Series([None] * len(df))).tolist()
+                growth = dict(zip(df["키워드"], df.get("_growth", [None] * len(df))))
+            elif has_naver:
+                for i, kw in enumerate(df["키워드"]):
+                    try:
+                        docs.append(blog_search(kw, nv_id, nv_sec, 1)["total"])
+                    except Exception:
+                        docs.append(None)
+                    prog.progress(35 + int(40 * (i + 1) / len(df)), f"문서수 확인 중... {kw}")
+                prog.progress(80, "최근 상승률 계산 중...")
+                try:
+                    growth = datalab_growth(tuple(df["키워드"].head(20)), nv_id, nv_sec)
+                except Exception as e:
+                    st.caption(f"데이터랩 상승률 생략: {e}")
+            else:
+                docs = [None] * len(df)
+
+            df["블로그문서수"] = docs
+            df["상승률"] = df["키워드"].map(growth)
+            scored = [score_row(v, d if pd.notna(d) else None, g if pd.notna(g) else None)
+                      for v, d, g in zip(df["월간검색량"], df["블로그문서수"], df["상승률"])]
+            df["점수"] = [s[0] for s in scored]
+            df["등급"] = [s[1] for s in scored]
+            df["경쟁비율"] = [s[2] for s in scored]
+            df = df.drop(columns=[c for c in df.columns if c.startswith("_")])
+            df = df.sort_values("점수", ascending=False).reset_index(drop=True)
+            st.session_state["kw_df"] = df
+            prog.progress(100, "완료!")
+            time.sleep(0.3)
+            prog.empty()
+        except EmptyResult as e:
+            prog.empty()
+            st.session_state.pop("kw_df", None)
+            st.warning(str(e))
+        except requests.HTTPError as e:
+            prog.empty()
+            st.error(f"API 호출 실패: {e.response.status_code} {e.response.text[:300]}")
+        except Exception as e:
+            prog.empty()
+            st.error(f"오류: {e}")
+
+    df = st.session_state.get("kw_df")
+    if df is not None and not df.empty:
+        st.subheader("🏆 오늘의 추천 TOP 5")
+        cols = st.columns(5)
+        for col, (_, r) in zip(cols, df.head(5).iterrows()):
+            with col, st.container(border=True):
+                st.caption(f"{r['등급']}등급 · {r['점수']}점")
+                st.markdown(f"**{r['키워드']}**")
+                trend = f" · 상승 {r['상승률']}배" if pd.notna(r["상승률"]) else ""
+                st.caption(f"월 검색 {r['월간검색량']:,}{trend}")
+
+        st.subheader("📊 전체 키워드")
+        st.caption("경쟁비율 = 블로그 문서수 ÷ 월간 검색량 (1 미만이면 검색 대비 글이 부족한 '블루오션') · "
+                   "상승률 = 최근 7일 ÷ 이전 4주 검색 추이 (1.2 이상이면 뜨는 중)")
+        show = ["등급", "점수", "키워드", "월간검색량", "모바일", "블로그문서수", "경쟁비율", "상승률", "광고경쟁도"]
+        st.dataframe(
+            df[show], width="stretch", hide_index=True,
+            column_config={
+                "점수": st.column_config.ProgressColumn("점수", min_value=0, max_value=100, format="%d"),
+                "월간검색량": st.column_config.NumberColumn(format="%d"),
+                "모바일": st.column_config.NumberColumn(format="%d"),
+                "블로그문서수": st.column_config.NumberColumn(format="%d"),
+            },
+        )
+        st.download_button("⬇️ 키워드 표 CSV 저장", df[show].to_csv(index=False).encode("utf-8-sig"),
+                           f"keywords_{date.today()}.csv", "text/csv")
+
+        st.divider()
+        pick_col, sub_col = st.columns([1, 1])
+        with pick_col:
+            pick = st.selectbox("원고 쓸 메인 키워드", df["키워드"].tolist())
+        with sub_col:
+            subs = st.multiselect("보조 키워드 (같이 넣을 키워드 1~2개)",
+                                  [k for k in df["키워드"] if k != pick], max_selections=2)
+        if st.button("✅ 이 키워드로 원고 쓰기 → '2. 원고 작성' 탭으로 이동하세요", type="primary"):
+            st.session_state["main_kw"] = pick
+            st.session_state["sub_kws"] = subs
+            st.success(f"'{pick}' 선택 완료! 위쪽 ✍️ 2. 원고 작성 탭을 눌러주세요.")
+
+    st.divider()
+    with st.expander("⚡ 지금 구글에서 뜨는 이슈 키워드 보기 (참고용)"):
+        st.caption("연예·사건 이슈는 조회수가 반짝 오르지만, 맛집 블로그에 섞이면 블로그 주제 전문성이 흐려져요. "
+                   "내 카테고리와 맞는 것만 시드로 가져가세요.")
+        if st.button("불러오기"):
+            try:
+                st.session_state["gtrends"] = DEMO_TRENDS if demo else google_trends_kr()
+            except Exception as e:
+                st.error(f"구글 트렌드 불러오기 실패: {e}")
+        if st.session_state.get("gtrends"):
+            st.dataframe(pd.DataFrame(st.session_state["gtrends"]), width="stretch", hide_index=True)
+
+# ─────────────────────────── TAB 2 ───────────────────────────
+with tab2:
+    left, right = st.columns([1, 1.3])
+    with left:
+        kw = st.text_input("메인 키워드", st.session_state.get("main_kw", ""), placeholder="예: 성수 방어회")
+        sub_kws = st.session_state.get("sub_kws", [])
+        if sub_kws:
+            st.caption("보조 키워드: " + ", ".join(sub_kws))
+        post_type = st.selectbox("글 유형", list(POST_TYPES.keys()))
+        photos = st.slider("올릴 사진 장수", 5, 30, 15)
+
+        st.markdown("**가게/주제 정보** — 아는 것만 적으세요. 비워두면 빈칸으로 남겨요.")
+        i1, i2 = st.columns(2)
+        with i1:
+            shop = st.text_input("가게 이름")
+            addr = st.text_input("위치 / 가는 법")
+            hours = st.text_input("영업시간 / 브레이크")
+        with i2:
+            menu = st.text_input("먹은 메뉴 + 가격")
+            park = st.text_input("주차 / 웨이팅")
+            who = st.text_input("누구랑 / 방문 목적", placeholder="예: 남편이랑 연말 데이트")
+        memo = st.text_area(
+            "📝 내 경험 메모 (가장 중요!)", height=170,
+            placeholder="생각나는 대로 막 적어도 돼요.\n예) 방어 두께 엄청 두꺼움. 대방어 중 45000원. "
+                        "기름진데 안 느끼함. 사장님이 김 싸먹는 법 알려줌. 7시 도착했는데 20분 웨이팅. "
+                        "매운탕은 좀 짰음. 재방문 의사 있음",
+        )
+        st.caption("메모가 구체적일수록 AI 티가 덜 나고, 네이버가 '경험 기반 글'로 인식하기 쉬워요.")
+
+        competitors = []
+        if kw and has_naver and not demo:
+            try:
+                competitors = blog_search(kw, nv_id, nv_sec, 10)["items"]
+            except Exception:
+                competitors = []
+        if competitors:
+            with st.expander(f"👀 지금 '{kw}' 상위 노출 글 {len(competitors)}개"):
+                for c in competitors:
+                    st.markdown(f"- [{c['title']}]({c['link']}) `{c['date']}`")
+
+        gen = st.button("🪄 원고 초안 만들기", type="primary", width="stretch", disabled=not kw)
+
+    with right:
+        if gen:
+            info = {"가게 이름": shop, "위치/가는 법": addr, "영업시간": hours,
+                    "메뉴/가격": menu, "주차/웨이팅": park, "동행/목적": who}
+            with st.spinner("원고 쓰는 중... (20~60초)"):
+                try:
+                    if demo or not has_ai:
+                        if not demo:
+                            st.warning("AI 키가 없어서 예시 원고를 보여드려요.")
+                        raw = demo_post(kw)
+                    else:
+                        raw = call_llm(provider, model, ai_key, SYSTEM_PROMPT,
+                                       build_user_prompt(kw, sub_kws, post_type, info, memo,
+                                                         photos, competitors))
+                    st.session_state["post"] = parse_post(raw)
+                    st.session_state["post_kw"] = kw
+                    st.session_state["post_photos"] = photos
+                except Exception as e:
+                    st.error(f"원고 생성 실패: {e}")
+
+        post = st.session_state.get("post")
+        if post:
+            pkw = st.session_state.get("post_kw", kw)
+            q = quality_check(post["본문"], pkw, st.session_state.get("post_photos", photos))
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("글자수(공백제외)", f"{q['글자수(공백제외)']:,}",
+                      "적당" if 1500 <= q["글자수(공백제외)"] <= 2500 else "조정 필요",
+                      delta_color="normal" if 1500 <= q["글자수(공백제외)"] <= 2500 else "inverse")
+            m2.metric("키워드 반복", f"{q['키워드 반복']}회",
+                      "적당" if 3 <= q["키워드 반복"] <= 6 else "조정 필요",
+                      delta_color="normal" if 3 <= q["키워드 반복"] <= 6 else "inverse")
+            m3.metric("AI 말투", f"{len(q['AI 말투'])}건", "깔끔" if not q["AI 말투"] else "수정 필요",
+                      delta_color="normal" if not q["AI 말투"] else "inverse")
+            m4.metric("직접 채울 빈칸", f"{len(q['직접 채울 빈칸'])}곳")
+
+            if q["AI 말투"]:
+                st.warning("AI 말투 발견 → 직접 바꿔주세요: " + ", ".join(sorted(set(q["AI 말투"]))))
+
+            st.markdown("#### 제목 후보")
+            for t in post["제목목록"][:5]:
+                st.code(t, language=None)
+
+            st.markdown("#### 본문")
+            st.caption("오른쪽 위 복사 버튼으로 복사 → 네이버 스마트에디터에 붙여넣기 → [✍️] 빈칸 채우고 [📷] 자리에 직접 찍은 사진 넣기")
+            st.code(post["본문"], language=None, wrap_lines=True)
+
+            st.markdown("#### 해시태그")
+            st.code(post["해시태그"], language=None, wrap_lines=True)
+
+            if post["차별화포인트"]:
+                with st.expander("💡 경쟁 글과 다른 점"):
+                    st.markdown(post["차별화포인트"])
+
+            if q["직접 채울 빈칸"]:
+                with st.expander(f"✍️ 발행 전 채울 빈칸 {len(q['직접 채울 빈칸'])}곳"):
+                    for i, b in enumerate(q["직접 채울 빈칸"]):
+                        st.checkbox(b, key=f"blank_{i}")
+
+            full = (f"[제목 후보]\n" + "\n".join(post["제목목록"]) +
+                    f"\n\n[본문]\n{post['본문']}\n\n[해시태그]\n{post['해시태그']}\n")
+            st.download_button("⬇️ 원고 .txt 저장", full.encode("utf-8"),
+                               f"{pkw.replace(' ', '_')}_{datetime.now():%m%d_%H%M}.txt")
+        else:
+            st.info("왼쪽에 키워드와 내 경험 메모를 넣고 '원고 초안 만들기'를 눌러주세요.")
+
+# ─────────────────────────── TAB 3 ───────────────────────────
+with tab3:
+    st.markdown("""
+### 이 프로그램을 쓰는 순서
+1. **주제 발굴** 탭에서 지역·시즌 넣고 → S·A등급 키워드 고르기
+2. 실제로 그 가게에 가서 사진 찍고, 폰 메모장에 느낀 점 막 적기
+3. **원고 작성** 탭에 메모 붙여넣고 초안 받기
+4. 스마트에디터에 붙여넣고 **빈칸 채우기 + 내 말투로 30% 이상 고치기** + 직접 찍은 사진 넣기
+5. 발행
+
+### 왜 '완전 자동 발행'이 아닌가요?
+네이버는 AI로 대량 생산된 글, 실제 경험이 없는 글을 걸러내는 쪽으로 검색 로직을 계속 강화하고 있어요.
+자동 생성 → 자동 발행을 반복하면 블로그 전체가 검색에서 밀리는 이른바 '저품질'에 걸릴 위험이 커지고,
+그러면 애드포스트 수익도 같이 0에 가까워져요. 그래서 이 프로그램은 **조사·구성·초안까지 자동**, **경험과 사진은 직접**으로 나눴어요.
+
+### 발행 전 체크리스트
+- [ ] 직접 찍은 사진 10장 이상 (다른 블로그·AI 이미지 X)
+- [ ] [✍️] 빈칸 전부 채웠는지
+- [ ] AI 말투 경고 0건
+- [ ] 제목 앞쪽에 메인 키워드
+- [ ] 지도(장소) 첨부
+- [ ] 하루 1~2개까지만 발행 (한 번에 몰아서 X)
+
+### 애드포스트 수익을 올리는 쪽으로 쓰려면
+- 애드포스트 수익은 **조회수 × 체류시간**의 영향을 받아요. 사진 사이사이 짧은 문단 + 정보 요약 블록이 체류시간에 유리해요.
+- 같은 지역 키워드를 꾸준히 쌓으면(예: 성수 맛집 시리즈) 그 지역 검색에서 블로그 신뢰도가 올라가요.
+- 시즌 키워드는 **2~3주 먼저** 쓰는 게 좋아요. 12월 초에 '크리스마스 케이크', 11월 중순에 '방어'처럼요.
+""")
