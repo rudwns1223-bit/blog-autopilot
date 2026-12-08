@@ -1074,18 +1074,28 @@ with tab1:
                            "포장", "배달", "근처", "주변", "데이트", "모임", "디저트", "브런치"}
                 core = {t for s_ in seeds for t in re.split(r"\s+", s_) if len(t) >= 2 and t not in GENERIC}
                 reg = region.replace(" ", "")
+                # '공릉역' → '공릉' 으로 줄여서 공릉동맛집·공릉맛집도 함께 잡아요
+                reg_core = re.sub(r"(역|동|구|시)$", "", reg) if len(reg) > 2 else reg
                 def _keep(k):
                     k2 = k.replace(" ", "")
                     if reg and category == "맛집·카페":
-                        return reg in k2
+                        return reg_core in k2
                     return any(t in k2 for t in core) if core else True
                 df = df[df["키워드"].apply(_keep)]
+            related_n = len(df)
             if has_searchad or demo:
-                df = df[df["월간검색량"] >= min_vol]
+                big = df[df["월간검색량"] >= min_vol]
+                if big.empty and related_n:
+                    st.info(f"월 검색량 {min_vol:,} 이상인 키워드가 없어서, 관련 키워드 {related_n}개를 검색량 순으로 보여드려요. "
+                            "동네 키워드는 월 수백 회가 보통이고, 대신 경쟁이 적어 상위 노출이 쉬워요. "
+                            "다음부터는 최소 검색량을 100~300으로 낮춰 보세요.")
+                else:
+                    df = big
             df = df.sort_values("월간검색량", ascending=False).head(40).reset_index(drop=True)
 
             if df.empty:
-                raise EmptyResult("조건에 맞는 키워드가 없어요. 최소 검색량을 낮추거나 시드를 바꿔보세요.")
+                raise EmptyResult("관련 키워드를 찾지 못했어요. 시드를 넓혀 보세요 "
+                                  "(예: 공릉역 돈까스 → 공릉역 맛집, 공릉동 맛집, 노원 돈까스).")
 
             prog.progress(35, "블로그 문서수 확인 중...")
             docs, growth = [], {}
