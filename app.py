@@ -1494,9 +1494,20 @@ def copied_from_sample(body: str, n: int = 12) -> list:
     return hits
 
 
+def keyword_count(body: str, kw: str) -> int:
+    """키워드 반복 횟수: 띄어쓰기 차이는 무시. 3단어 이상 긴 키워드는 앞 단어(지역 등)를 뺀 핵심 구절도 인정"""
+    toks = kw.split()
+    if not toks:
+        return 0
+    pat = lambda ts: r"\s*".join(re.escape(t) for t in ts)
+    exact = len(re.findall(pat(toks), body))
+    core = len(re.findall(pat(toks[1:]), body)) if len(toks) >= 3 else 0
+    return max(exact, core)
+
+
 def quality_check(body: str, kw: str, photos: int) -> dict:
     no_space = re.sub(r"\s", "", body)
-    kw_count = body.count(kw) if kw else 0
+    kw_count = keyword_count(body, kw)
     tone_hits = []
     for p in AI_TONE_PATTERNS:
         for m in re.finditer(p, body):
@@ -1724,6 +1735,8 @@ def unverified_number_lines(body: str) -> list:
     out = []
     for line in body.splitlines():
         t = line.strip()
+        if t.startswith(("▶", "#")):
+            continue
         if re.search(r"\d[\d,]*\s?(원|만\s?원)|\d{1,2}월\s?\d{1,2}일", t) and not CITE_RE.search(t) \
                 and "확인 필요" not in t and "기준" not in t:
             out.append(t)
@@ -1756,7 +1769,14 @@ def readiness(post: dict, kw: str, q: dict, photos_target: int, target_lo: int =
     for ok, label in sponsor or []:
         items.append((ok, "[체험단] " + label, 0))
     for ok, label in extra or []:
-        items.append((ok, label, 0))
+        items.append((ok, label, 10))
+    if extra:   # 정보성 글: 배점을 100점 기준으로 다시 맞춤
+        total_w = sum(w for _, _, w in items) or 100
+        score_raw = sum(w for ok, _, w in items if ok)
+        score = round(score_raw * 100 / total_w)
+        if sponsor and not all(ok for ok, _ in sponsor):
+            score = min(score, 79)
+        return score, items
     score = sum(w for ok, _, w in items if ok)
     if sponsor and not all(ok for ok, _ in sponsor):
         score = min(score, 79)   # 체험단 조건을 못 지키면 발행 불가 수준으로
@@ -2134,16 +2154,17 @@ def show_post(post: dict, kw: str, key: str, photos_target: int = 0, target_lo: 
     extra, unv = [], []
     if info_mode:
         unv = unverified_number_lines(post["본문"])
-        searched = (post.get("_meta") or {}).get("search_used")
-        extra.append((not unv or searched, f"출처 번호 없는 가격·날짜 {len(unv)}줄"
-                      + (" (Google 검색 기반 — 그래도 주요 숫자는 공식 채널 확인)" if searched and unv else "")))
+        ukeys = [f"unv_{key}_{hashlib.md5(l.encode()).hexdigest()[:8]}" for l in unv]
+        checked = sum(1 for k in ukeys if st.session_state.get(k))
+        extra.append((checked == len(unv), f"출처 없는 가격·날짜 확인 {checked}/{len(unv)}줄"
+                      + (" — 아래 목록에서 확인한 줄을 체크하세요" if checked < len(unv) else "")))
     score, items = readiness(post, kw, q, photos_target, target_lo, my_recent_posts(), sponsor, extra)
     show_readiness(score, items)
     if info_mode and unv:
         with st.expander(f"🔎 발행 전에 공식 채널에서 확인할 숫자 {len(unv)}줄"):
             st.caption("출처 번호가 없는 가격·날짜예요. AI가 잘못 알고 있을 수 있으니 공식 사이트·앱에서 한 번씩 확인해 주세요.")
-            for i, line in enumerate(unv):
-                st.checkbox(line[:120], key=f"unv_{key}_{i}")
+            for line, k in zip(unv, ukeys):
+                st.checkbox(line[:120], key=k)
     if q["예전 글과 겹침"]:
         st.error(f"⚠️ 예전 블로그 글과 똑같은 문장 {len(q['예전 글과 겹침'])}개 — 그대로 올리면 네이버가 유사 문서로 볼 수 있어요. "
                  "'검수 및 다듬기'를 누르거나 직접 바꿔주세요:\n\n" + "\n".join(f"- {h}" for h in q["예전 글과 겹침"][:8]))
@@ -2182,6 +2203,72 @@ def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra:
     with st.expander("👀 서식 미리보기 (복사 버튼이 안 되면 여기를 드래그해서 복사)"):
         st.markdown(f'<div style="background:#fff;border-radius:12px;padding:18px 22px;">{html_body}</div>',
                     unsafe_allow_html=True)
+
+
+def fix_instructions(post: dict, kw: str, q: dict, need_images: int, info_mode: bool) -> list:
+    """발행 준비도에서 AI가 고칠 수 있는 항목만 수정 지시문으로"""
+    body = post["본문"]
+    out = []
+    if q["키워드 반복"] < 3:
+        out.append(f"메인 키워드 '{kw}'가 {q['키워드 반복']}번뿐이야. 소제목 1곳, 자주 묻는 질문이나 본문 1곳, 마무리 1곳에 "
+                   "자연스럽게 넣어 총 4~5번이 되게 해. 억지 반복은 금지.")
+    if info_mode:
+        n_img = body.count("[🖼️")
+        if n_img < need_images:
+            out.append(f"[🖼️ 이미지: 종류 - 내용] 자리가 {n_img}개뿐이야. 6~7개로 늘려. 대표 썸네일 1, 무드 사진 2, "
+                       "공식 캡처 2, 요약 카드 1~2 비율로, 소제목마다 최소 1개. ===이미지기획===도 같은 개수로 다시 써.")
+    elif q["사진 표시"] < need_images:
+        out.append(f"[📷 사진] 자리가 {q['사진 표시']}개뿐이야. 내용 흐름에 맞게 {need_images}개 이상으로 늘려.")
+    if q["사진 최대 연속"] >= 3:
+        out.append("사진 표시가 3개 이상 연달아 있는 곳을 1~2장씩 나누고, 각 사진 아래에 그 사진 설명 문단을 붙여.")
+    if q["AI 말투"]:
+        out.append("이 표현들을 담백한 해요체로 바꿔: " + ", ".join(sorted(set(q["AI 말투"]))))
+    if q["반말 문장"]:
+        out.append("반말 메모체 문장을 해요체로 바꿔: " + " / ".join(q["반말 문장"][:5]))
+    if q["예전 글과 겹침"]:
+        out.append("예전 글과 똑같은 문장을 새 표현으로 바꿔: " + " / ".join(q["예전 글과 겹침"][:5]))
+    return out
+
+
+def score_up_tools(state_key: str, prompt_key: str, system_key: str, kw: str, q: dict, need_images: int,
+                   info_mode: bool, search_key: str = None, images=None):
+    """🔧 점수 올리기 자동 수정 + ✏️ 직접 고치기"""
+    post = st.session_state.get(state_key)
+    if not post:
+        return
+    todo = fix_instructions(post, kw, q, need_images, info_mode)
+    blanks = q["직접 채울 빈칸"]
+    c1, c2 = st.columns([1.2, 1])
+    with c1:
+        label = f"🔧 점수 올리기 자동 수정 ({len(todo)}가지)" if todo else "🔧 AI가 고칠 항목 없음"
+        if st.button(label, type="primary", width="stretch", disabled=not todo, key=f"fix_{state_key}",
+                     help="키워드 반복·이미지 수·AI 말투·반말·사진 연속 배치를 한 번에 고쳐요. 새 사실은 추가하지 않아요."):
+            if demo or not has_ai or not st.session_state.get(prompt_key):
+                st.warning("AI 키를 넣고 원고를 한 번 만든 뒤에 쓸 수 있어요.")
+            else:
+                with st.spinner("점수 깎인 부분을 고치는 중..."):
+                    try:
+                        up = (st.session_state[prompt_key] + f"\n\n[이전 원고]\n{post['본문']}\n\n[수정 요청 — 아래만 고치고 "
+                              "나머지 내용·사실·출처 번호·빈칸은 그대로 둬. 같은 출력 형식으로 전체를 다시 써]\n- " + "\n- ".join(todo))
+                        new = write_post(up, st.session_state[system_key], kw, temperature=0.4, images=images,
+                                         search=st.session_state.get(search_key, False) if search_key else False)
+                        for k_ in ("이미지기획", "요약카드", "참고자료", "차별화포인트"):
+                            new[k_] = new.get(k_) or post.get(k_, "")
+                        st.session_state[state_key] = new
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"자동 수정 실패: {e}")
+    with c2:
+        if blanks:
+            st.caption(f"✍️ 빈칸 {len(blanks)}곳은 AI가 채울 수 없어요(지어내면 안 되니까요). "
+                       "아래 '본문 직접 고치기'에서 확인한 정보로 채우면 점수가 올라가요.")
+    with st.expander("✏️ 본문 직접 고치기 (고치고 '적용'을 누르면 점수가 바로 다시 계산돼요)"):
+        edited = st.text_area("본문", post["본문"], height=360, key=f"edit_{state_key}_{hash(post['본문']) % 10**8}",
+                              label_visibility="collapsed")
+        if st.button("적용", key=f"apply_{state_key}"):
+            post["본문"] = edited
+            st.session_state[state_key] = post
+            st.rerun()
 
 
 # ─────────────────────────── TAB 2 ───────────────────────────
@@ -2391,6 +2478,8 @@ with tab2:
             sp_checks = sponsor_checks(post["본문"], post["제목목록"], sp, len(photo_names) or
                                        quality_check(post["본문"], pkw, 0)["사진 표시"]) if sp else None
             q = show_post(post, pkw, "review", st.session_state.get("post_photos", photos), lo, sp_checks)
+            score_up_tools("post", "last_prompt", "last_system", pkw, q,
+                           max(8, min(st.session_state.get("post_photos", photos) or 8, 15)), False, images=images)
             show_polish_button("post", evidence + st.session_state.get("review_evidence_sp", ""), pkw, images)
 
             with st.form("rewrite"):
@@ -2529,7 +2618,8 @@ with tab_info:
         if ipost:
             pkw = st.session_state.get("info_post_kw", ikw)
             show_meta(ipost)
-            show_post(ipost, pkw, "info", 6, ilo, info_mode=True)
+            iq = show_post(ipost, pkw, "info", 6, ilo, info_mode=True)
+            score_up_tools("info_post", "info_prompt", "info_system", pkw, iq, 6, True, search_key="info_search")
             grounding = (ipost.get("_meta") or {}).get("sources") or []
             show_polish_button("info_post", evidence_all + (
                 "\n\n[Google 검색 출처]\n" + "\n".join(f"- {g['title']} {g['uri']}" for g in grounding)
