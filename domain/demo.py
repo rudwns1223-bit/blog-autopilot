@@ -20,7 +20,9 @@ def demo_keywords(seeds: list) -> list:
                          "_docs": int(vol * rnd.uniform(0.2, 12)),
                          "_growth": round(rnd.uniform(0.7, 1.9), 2),
                          "_dates": [(date.today() - timedelta(days=int(rnd.expovariate(1 / rnd.choice([40, 120, 400])))))
-                                    .strftime("%Y%m%d") for _ in range(10)]})
+                                    .strftime("%Y%m%d") for _ in range(10)],
+                         "_titles": [(kw if rnd.random() < rnd.choice([0.2, 0.5, 0.9]) else s.split()[0] + " 다녀온 후기")
+                                     + f" 후기 {i}" for i in range(10)]})
     return rows
 
 
