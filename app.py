@@ -161,6 +161,7 @@ def badge_row(items: list, key: str = None):
 
 GEMINI_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"]
 GEMINI_FALLBACK = "gemini-3.5-flash-lite"
+IMAGE_MODELS = ["gemini-3.1-flash-lite-image", "gemini-3.1-flash-image", "gemini-nano-banana-2.1"]
 GROQ_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
 CLAUDE_MODELS = ["claude-sonnet-5-5", "claude-haiku-5-5"]
 
@@ -972,18 +973,22 @@ INFO_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. �
 [구성 — 이 순서를 지킨다]
 1. 오프닝 2~3줄: 왜 이 정리를 했는지 (내 경험 한 줄이 있으면 여기에)
 2. '📌 한눈에 보는 핵심 요약' — 결론 3~5줄 (가격대, 기간, 핵심 팁)과 기준일
-3. 본론: 소제목(▶로 시작) 3~5개. 소제목 아래 소개 문단은 1~2문장씩 끊는다.
+3. 본론: 소제목 3~5개. 모든 대섹션 소제목은 반드시 줄 맨 앞에 '▶ '(화살표+띄어쓰기)로 시작한다. 소제목 아래 소개 문단은 1~2문장씩 끊는다.
    비교 정리는 마크다운 표 대신, 모바일에서 계층이 보이게 아래 모양으로 쓴다(매장명은 굵게, 세부 항목은 · 로):
    ◾ **이름**
    · 가격: …
    · 특징: … (1~2문장)
    · 이런 분께: …
-   (항목 사이에는 빈 줄)
+   ◾ **매장명** 블록과 블록 사이에는 반드시 빈 줄을 한 줄 넣는다. 한 블록 안의 · 항목 사이에는 빈 줄을 넣지 않는다.
 4. '❓ 자주 묻는 질문' — Q. / A. 형식 3~4개. 출처가 없는 일반 규정(주차, 취소, 환불 등)은 단정하지 말고 '매장마다 달라요'와 확인 방법으로 답한다.
 5. '☑️ 방문·이용 전 체크리스트' — 4~6개
 6. 마무리 1~2문장. 담백하게. 감성 미사여구(이야기꽃, 온기가 채워지는, 포근한 등) 금지.
-7. 이미지 자리 [🖼️ 이미지: 종류 - 내용] 6~8개. 소제목마다 최소 1개, 글자만 이어지는 구간이 화면 두 번 이상 길어지지 않게.
-   종류는 '요약 카드', '섹션 카드', '공식 이미지 캡처(출처 표기)', '직접 찍은 사진', '체크리스트 카드' 중에서.
+7. 이미지 자리 [🖼️ 이미지: 종류 - 내용] 6~7개. 텍스트 카드에 치우치지 않게 아래 비율을 지킨다:
+   · 대표 썸네일 1장 (오프닝 바로 위)
+   · 글자 없는 감성 무드 사진 2장 (분위기 전환용, 소제목 사이)
+   · 공식 예약 페이지·전용 앱 화면 캡처 2장 (출처 표기, 비교 정리 근처)
+   · 핵심 요약 또는 비교 카드 1~2장 (핵심 요약 아래, 체크리스트 근처)
+   종류 이름은 '대표 썸네일', '무드 사진', '공식 캡처', '요약 카드' 중 하나로 쓴다.
 - 본문은 공백 제외 {lo}~{hi}자.
 
 [사실 규칙 — 가장 중요]
@@ -1017,7 +1022,8 @@ INFO_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. �
 ===참고자료===
 ([출처 자료]에서 실제로 쓴 것만: [번호] 제목 - 뉴스/블로그. 없으면 '없음')
 ===이미지기획===
-(본문의 [🖼️] 자리마다 한 줄씩: 번호 | 들어갈 소제목 | 종류 | 무엇을 담을지 | 구하는 법)"""
+(본문의 [🖼️] 자리마다 한 줄씩, 칸은 | 로 구분: 번호 | 들어갈 소제목 | 종류 | 무엇을 담을지 | 구하는 법 | 영문 이미지 프롬프트
+ 마지막 칸은 '무드 사진'과 '대표 썸네일'일 때만 영어로 쓴다(사진 묘사만, 글자·로고·사람 얼굴 없이). 나머지 종류는 '-')"""
 
 # ── 수동 퇴고: 지어낸 내용·모순·AI 말투 정리 ──
 POLISH_PROMPT = """너는 꼼꼼한 블로그 편집자야. [근거 자료]와 [원고]를 대조해서 발행 가능한 최종본으로 다듬는다.
@@ -1058,8 +1064,9 @@ def polish_post(post: dict, evidence: str, kw: str, images=None) -> dict:
                    temperature=0.3, max_tokens=8000, images=images if provider != "Groq" else None,
                    fallback=gemini_fallback)
     new = parse_post(raw)
-    for k in ("참고자료", "차별화포인트"):
+    for k in ("참고자료", "차별화포인트", "이미지기획", "요약카드"):
         new[k] = new.get(k) or post.get(k, "")
+    new["_meta"] = post.get("_meta", {})
     return ensure_titles(new, kw)
 
 
@@ -1134,41 +1141,209 @@ def _wrap(draw, text: str, font, width: int) -> list:
     return lines
 
 
-def make_card(title: str, lines: list, footer: str, thumbnail: bool = False) -> bytes:
-    """블로그용 1080×1080 이미지 카드 (썸네일 / 요약 카드)"""
-    from PIL import Image, ImageDraw
+def _png(img) -> bytes:
     import io
-    W = 1080
-    bg, ink, accent, quiet = (250, 245, 236), (59, 47, 39), (200, 105, 63), (138, 119, 101)
-    img = Image.new("RGB", (W, W), bg)
-    d = ImageDraw.Draw(img)
-    d.rectangle([0, 0, W, 18], fill=accent)
-    if thumbnail:
-        f_title = _font(92)
-        rows = _wrap(d, title, f_title, W - 180)[:4]
-        y = (W - len(rows) * 120) // 2 - 40
-        for r in rows:
-            d.text((W // 2, y), r, font=f_title, fill=ink, anchor="ma")
-            y += 120
-        d.line([(W // 2 - 60, y + 30), (W // 2 + 60, y + 30)], fill=accent, width=6)
-    else:
-        f_title, f_line = _font(64), _font(46)
-        y = 110
-        for r in _wrap(d, title, f_title, W - 180)[:2]:
-            d.text((90, y), r, font=f_title, fill=ink)
-            y += 82
-        y += 40
-        d.line([(90, y), (W - 90, y)], fill=(225, 215, 200), width=3)
-        y += 60
-        for ln in lines[:5]:
-            d.ellipse([90, y + 22, 108, y + 40], fill=accent)
-            for j, r in enumerate(_wrap(d, ln, f_line, W - 240)[:2]):
-                d.text((135, y + j * 60), r, font=f_line, fill=ink)
-            y += 60 * min(len(_wrap(d, ln, f_line, W - 240)), 2) + 44
-    d.text((W // 2, W - 90), footer, font=_font(34), fill=quiet, anchor="ma")
     buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    img.convert("RGB").save(buf, format="PNG")
     return buf.getvalue()
+
+
+def _hex(h: str) -> tuple:
+    h = h.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def make_card(title: str, lines: list, footer: str, thumbnail: bool = False) -> bytes:
+    """에디토리얼 인포그래픽 카드 1080×1080: 크림 바탕 + 둥근 흰 카드 + 그림자 + 포인트 바 + 번호 배지"""
+    if thumbnail:
+        return make_magazine_thumbnail(title, None, footer)
+    from PIL import Image, ImageDraw, ImageFilter
+    W = 1080
+    bg, card, line_c = _hex(C["bg"]), (255, 253, 248), _hex(C["line"])
+    ink, accent, quiet = _hex(C["ink"]), _hex(C["accent"]), _hex(C["muted"])
+    img = Image.new("RGB", (W, W), bg)
+
+    # 내용 높이를 먼저 재서 카드 크기를 맞추고 가운데 배치 (아래가 휑하지 않게)
+    m = 64
+    probe = ImageDraw.Draw(img)
+    t_rows = len(_wrap(probe, title, _font(60), W - 2 * m - 112)[:2])
+    l_rows = [len(_wrap(probe, ln, _font(42), W - 2 * m - 112 - 76)[:2]) for ln in lines[:5]]
+    content_h = 70 + 44 + 76 * t_rows + 18 + 44 + sum(54 * r + 34 for r in l_rows) + 40
+    card_h = max(min(content_h, W - 200), 560)
+    top = (W - 70 - card_h) // 2
+    bottom = top + card_h
+    shadow = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle([m + 4, top + 14, W - m + 4, bottom + 14], 36, fill=(59, 47, 39, 55))
+    img.paste(shadow.filter(ImageFilter.GaussianBlur(18)), (0, 0), shadow.filter(ImageFilter.GaussianBlur(18)))
+    mask = Image.new("L", (W, W), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([m, top, W - m, bottom], 36, fill=255)
+    layer = Image.new("RGB", (W, W), card)
+    ImageDraw.Draw(layer).rectangle([m, top, W - m, top + 16], fill=accent)   # 상단 포인트 바 (모서리 안쪽)
+    img.paste(layer, (0, 0), mask)
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([m, top, W - m, bottom], 36, outline=line_c, width=2)
+
+    x0, y = m + 56, top + 70
+    d.text((x0, y), "SUMMARY", font=_font(26), fill=accent)
+    y += 44
+    for r in _wrap(d, title, _font(60), W - 2 * m - 112)[:2]:
+        d.text((x0, y), r, font=_font(60), fill=ink)
+        y += 76
+    y += 18
+    d.line([(x0, y), (W - m - 56, y)], fill=line_c, width=3)
+    y += 44
+    f_line, f_num = _font(42), _font(30)
+    for i, ln in enumerate(lines[:5], 1):
+        d.ellipse([x0, y + 2, x0 + 52, y + 54], fill=accent)
+        d.text((x0 + 26, y + 28), str(i), font=f_num, fill=(255, 255, 255), anchor="mm")
+        rows = _wrap(d, ln, f_line, W - 2 * m - 112 - 76)[:2]
+        for j, r in enumerate(rows):
+            d.text((x0 + 76, y + 6 + j * 54), r, font=f_line, fill=ink)
+        y += 54 * len(rows) + 34
+        if i < min(len(lines), 5):
+            d.line([(x0 + 76, y - 18), (W - m - 56, y - 18)], fill=(240, 232, 218), width=2)
+    d.text((W // 2, min(bottom + 56, W - 40)), footer, font=_font(30), fill=quiet, anchor="mm")
+    return _png(img)
+
+
+def gradient_background(seed: str = ""):
+    """사진이 없을 때 쓰는 감성 그라데이션 (테라코타 → 딥브라운 + 은은한 빛)"""
+    from PIL import Image, ImageDraw, ImageFilter
+    import hashlib as _h
+    W = 1080
+    palettes = [((214, 120, 74), (74, 48, 36)), ((196, 140, 96), (58, 44, 40)),
+                ((176, 96, 70), (40, 34, 38)), ((222, 168, 120), (92, 58, 44))]
+    a_, b_ = palettes[int(_h.md5(seed.encode()).hexdigest(), 16) % len(palettes)]
+    img = Image.new("RGB", (W, W))
+    px = img.load()
+    for yy in range(W):
+        for xx in range(0, W, 4):
+            t = min(1, (xx * 0.35 + yy * 0.65) / W)
+            c = tuple(int(a_[k] + (b_[k] - a_[k]) * t) for k in range(3))
+            for dx in range(4):
+                px[xx + dx, yy] = c
+    glow = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse([W * 0.45, -W * 0.15, W * 1.25, W * 0.6], fill=(255, 236, 210, 90))
+    glow = glow.filter(ImageFilter.GaussianBlur(120))
+    img.paste(glow, (0, 0), glow)
+    return img
+
+
+def _square(bg_bytes: bytes):
+    from PIL import Image, ImageOps
+    import io
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(bg_bytes))).convert("RGB")
+    s_ = min(im.size)
+    im = im.crop(((im.width - s_) // 2, (im.height - s_) // 2, (im.width + s_) // 2, (im.height + s_) // 2))
+    return im.resize((1080, 1080))
+
+
+def make_magazine_thumbnail(title: str, bg_bytes: bytes = None, footer: str = "", badge: str = "",
+                            watermark: str = "noori_world") -> bytes:
+    """매거진형 대표 썸네일: 사진(없으면 그라데이션) + 하단 어두운 그라데이션 + 흰 제목 3줄 + 배지 + 워터마크"""
+    from PIL import Image, ImageDraw
+    W = 1080
+    try:
+        img = _square(bg_bytes) if bg_bytes else gradient_background(title)
+    except Exception:
+        img = gradient_background(title)
+    img = img.convert("RGBA")
+
+    scrim = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(scrim)
+    start = int(W * 0.38)
+    for yy in range(start, W):
+        a = int(215 * ((yy - start) / (W - start)) ** 1.25)
+        sd.line([(0, yy), (W, yy)], fill=(20, 14, 10, a))
+    for yy in range(0, 160):                                   # 위쪽도 살짝 어둡게 (배지 가독성)
+        sd.line([(0, yy), (W, yy)], fill=(20, 14, 10, int(70 * (1 - yy / 160))))
+    img = Image.alpha_composite(img, scrim)
+    d = ImageDraw.Draw(img)
+
+    badge = badge or footer
+    if badge:
+        f_b = _font(30)
+        tw = d.textlength(badge, font=f_b)
+        d.rounded_rectangle([60, 60, 60 + tw + 44, 112], 26, fill=(255, 250, 242, 235))
+        d.text((82, 86), badge, font=f_b, fill=_hex(C["ink"]), anchor="lm")
+
+    f_t = _font(78)
+    rows = _wrap(d, title, f_t, W - 150)[:3]
+    y = W - 150 - len(rows) * 98
+    d.rounded_rectangle([64, y - 34, 154, y - 24], 5, fill=_hex(C["accent"]))
+    from PIL import ImageFilter
+    shadow = Image.new("RGBA", (W, W), (0, 0, 0, 0))
+    sdw = ImageDraw.Draw(shadow)
+    yy0 = y
+    for r in rows:
+        sdw.text((64, yy0 + 4), r, font=f_t, fill=(0, 0, 0, 150))
+        yy0 += 98
+    img = Image.alpha_composite(img, shadow.filter(ImageFilter.GaussianBlur(8)))   # 번지는 그림자
+    d = ImageDraw.Draw(img)
+    for r in rows:
+        d.text((64, y), r, font=f_t, fill=(255, 255, 255))
+        y += 98
+    d.text((64, W - 78), watermark, font=_font(30), fill=(255, 255, 255, 190))
+    return _png(img)
+
+
+def _find_image_b64(obj):
+    """응답 JSON 어디에 있든 base64 이미지 찾기 (Interactions·generateContent 모두 대응)"""
+    if isinstance(obj, dict):
+        for k in ("inlineData", "inline_data"):
+            if isinstance(obj.get(k), dict) and obj[k].get("data"):
+                return obj[k]["data"]
+        if obj.get("data") and isinstance(obj.get("data"), str) and len(obj["data"]) > 200 and (
+                obj.get("type") == "image" or str(obj.get("mime_type", obj.get("mimeType", ""))).startswith("image")):
+            return obj["data"]
+        for v in obj.values():
+            found = _find_image_b64(v)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_image_b64(v)
+            if found:
+                return found
+    return None
+
+
+IMAGE_NEG = ", no text, no letters, no watermark"
+
+
+def generate_ai_image(prompt: str, api_key: str, model_id: str) -> tuple:
+    """Gemini 이미지 생성 → (PNG/JPEG bytes 또는 None, 안내 메시지). 실패해도 예외 없이 돌려줘요."""
+    if not api_key:
+        return None, "Gemini API 키가 없어서 그라데이션 배경으로 대신했어요."
+    full = prompt.strip().rstrip(".") + IMAGE_NEG
+    tries = [
+        ("https://generativelanguage.googleapis.com/v1beta/interactions",
+         {"x-goog-api-key": api_key, "Content-Type": "application/json", "Api-Revision": "2026-05-20"},
+         {"model": model_id, "input": [{"type": "text", "text": full}],
+          "response_format": {"type": "image", "mime_type": "image/jpeg", "aspect_ratio": "1:1"}}),
+        (f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent",
+         {"x-goog-api-key": api_key, "Content-Type": "application/json"},
+         {"contents": [{"role": "user", "parts": [{"text": full}]}],
+          "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}),
+    ]
+    last = ""
+    for url, headers, body in tries:
+        try:
+            r = requests.post(url, headers=headers, json=body, timeout=120)
+        except Exception as e:
+            last = str(e)
+            continue
+        if r.status_code == 200:
+            b64 = _find_image_b64(r.json())
+            if b64:
+                return base64.b64decode(b64), "AI 배경을 만들었어요."
+            last = "응답에 이미지가 없었어요"
+            continue
+        last = f"{r.status_code}"
+        if r.status_code == 429:
+            return None, ("이미지 생성 무료 한도가 없거나 다 썼어요(429). 무료 키는 이미지 모델이 막혀 있는 경우가 많아요. "
+                          "그라데이션 배경으로 대신했어요 — 영문 프롬프트를 Gemini 앱에 붙여넣어 만든 뒤 업로드해도 돼요.")
+    return None, f"AI 배경을 만들지 못했어요({last}). 그라데이션 배경으로 대신했어요."
 
 
 def short(text: str, n: int) -> str:
@@ -1178,6 +1353,22 @@ def short(text: str, n: int) -> str:
         return text
     cut = text[:n].rsplit(" ", 1)[0]
     return (cut if len(cut) >= n // 2 else text[:n]).strip()
+
+
+def parse_image_plan(text: str) -> list:
+    """===이미지기획=== → [{no, where, kind, what, how, prompt}] (영문 프롬프트는 무드 사진·썸네일만)"""
+    rows = []
+    for line in (text or "").splitlines():
+        if "|" not in line:
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if not cells or cells[0] in ("번호", "No", "#") or set(cells[0]) <= set("-: "):
+            continue
+        cells += [""] * (6 - len(cells))
+        prompt = cells[5] if cells[5] not in ("-", "—", "") and re.search(r"[A-Za-z]{4,}", cells[5]) else ""
+        rows.append({"no": cells[0], "where": cells[1], "kind": cells[2], "what": cells[3], "how": cells[4],
+                     "prompt": prompt})
+    return rows
 
 
 def section_cards(body: str) -> list:
@@ -1268,7 +1459,12 @@ A. [✍️ 최신 확인 필요: 추천 시간대]
 #{kw.replace(' ', '')} #방어시세 #노량진수산시장 #겨울제철 #방어회
 ===참고자료===
 [1] (데모) 대방어 시세 kg당 3만원대 - 뉴스
-[3] (데모) 노량진 방어 사는 법 - 블로그"""
+[3] (데모) 노량진 방어 사는 법 - 블로그
+===이미지기획===
+1 | 오프닝 위 | 대표 썸네일 | 제목이 들어간 대표 이미지 | 앱에서 자동 생성 | Fresh sliced yellowtail sashimi on a wooden board, warm winter evening light, top view
+2 | 크기별 가격 비교 위 | 무드 사진 | 수산시장 분위기 | AI 생성 또는 직접 촬영 | Bustling Korean fish market stalls at dusk, glowing lights, soft bokeh
+3 | 크기별 가격 비교 | 공식 캡처 | 시세 안내 화면 | 공식 홈페이지 캡처, 출처 표기 | -
+4 | 핵심 요약 아래 | 요약 카드 | 가격 요약 | 앱에서 자동 생성 | -"""
 
 
 def parse_post(text: str) -> dict:
@@ -1637,6 +1833,14 @@ with st.sidebar:
             model = st.text_input("모델 ID")
         st.caption("무료 한도·서버 붐빔이면 잠깐 쉬고 최대 2번 자동으로 다시 시도해요.")
 
+    with st.expander("🎨 이미지 생성 (썸네일·무드 사진)", expanded=False):
+        img_key = st.text_input("Gemini API Key (이미지용)", secret("GEMINI_API_KEY"), type="password",
+                                key="img_key", help="AI 글쓰기와 같은 키를 써요. 비워두면 그라데이션 배경으로 만들어요.")
+        img_model = st.selectbox("이미지 모델", IMAGE_MODELS + ["직접 입력"], key="img_model_sel")
+        if img_model == "직접 입력":
+            img_model = st.text_input("이미지 모델 ID", key="img_model_custom")
+        st.caption("무료 키는 이미지 모델이 막혀 있는 경우가 많아요. 실패하면 자동으로 그라데이션 배경을 써요.")
+
     has_searchad = all([sa_cid, sa_acc, sa_sec])
     has_naver = all([nv_id, nv_sec])
     has_ai = bool(ai_key)
@@ -1782,12 +1986,12 @@ with tab1:
                     except Exception as e:
                         docs.append(None)
                         doc_err = doc_err or e
+                    prog.progress(35 + int(40 * (i + 1) / len(df)), f"문서수 확인 중... {kw}")
                 if doc_err is not None:
                     code = getattr(getattr(doc_err, "response", None), "status_code", "")
                     st.error(f"블로그 문서수를 못 가져왔어요 ({code}). 사이드바 '🔑 네이버 검색·데이터랩'에서 "
                              "'키를 어디서 받았나요?'가 키 발급처와 맞는지, Client ID·Secret이 정확한지 확인하세요. "
                              f"지금 설정: {'NAVER API HUB' if nv_kind == 'hub' else '네이버 개발자센터(예전 키)'}")
-                    prog.progress(35 + int(40 * (i + 1) / len(df)), f"문서수 확인 중... {kw}")
                 prog.progress(80, "최근 상승률 계산 중...")
                 try:
                     growth = datalab_growth(tuple(df["키워드"].head(20)), nv_id, nv_sec, nv_kind)
@@ -2362,44 +2566,117 @@ with tab_info:
                 for tb in tables:
                     st.markdown(tb)
 
-            st.markdown("#### 🖼️ 이미지 카드 (사진 대신 · 자동 생성)")
-            card_lines = [l.strip(" -•·◾") for l in ipost.get("요약카드", "").splitlines() if l.strip(" -•·◾")]
+            st.markdown("#### 🖼️ 대표 썸네일 · 이미지")
+            plan_rows = parse_image_plan(ipost.get("이미지기획", ""))
+            mood_prompts = [r["prompt"] for r in plan_rows if r["prompt"]]
             footer = f"noori_world · {date.today():%Y.%m.%d} 기준"
             title0 = (ipost["제목목록"] or [pkw])[0]
+
+            # ① 매거진 썸네일
+            th1, th2 = st.columns([1, 1.15])
+            with th2:
+                thumb_title = st.text_input("썸네일 제목 (3줄 이내)", title0, key="thumb_title")
+                thumb_badge = st.text_input("상단 배지", f"{date.today():%Y.%m} · {itype.split('·')[0]}", key="thumb_badge")
+                bg_file = st.file_uploader("배경 사진 올리기 (직접 찍은 사진이 가장 좋아요)",
+                                           type=["jpg", "jpeg", "png", "webp"], key="thumb_bg")
+                bg_prompt = st.text_area("AI 배경 프롬프트 (영문)", mood_prompts[0] if mood_prompts else
+                                         f"Cozy editorial food photography for a Korean lifestyle blog about {pkw}, "
+                                         "warm soft window light, shallow depth of field, festive mood",
+                                         height=90, key="thumb_prompt")
+                if st.button("🎨 AI 감성 배경 사진 생성", width="stretch", key="gen_bg"):
+                    with st.spinner("배경 사진 만드는 중... (최대 1분)"):
+                        img_bytes, msg = generate_ai_image(bg_prompt, img_key, img_model)
+                    st.session_state["thumb_bg_ai"] = img_bytes
+                    (st.success if img_bytes else st.info)(msg)
+                if st.session_state.get("thumb_bg_ai") and not bg_file and st.button("AI 배경 지우기", key="clr_bg"):
+                    st.session_state.pop("thumb_bg_ai", None)
+                    st.rerun()
+            bg_bytes = bg_file.getvalue() if bg_file else st.session_state.get("thumb_bg_ai")
             try:
-                cards = [("대표 썸네일", make_card(title0, [], footer, thumbnail=True)),
-                         ("한눈에 요약", make_card(pkw, card_lines or ["[요약카드 내용 없음]"], footer))]
-                for t_, lines_ in section_cards(strip_cites(ipost["본문"])):
-                    cards.append((t_, make_card(t_, lines_, footer)))
-                st.caption(f"카드 {len(cards)}장 — 본문의 [🖼️] 자리에 순서대로 넣으면 글자만 이어지는 구간이 끊겨서 읽기 편해져요.")
-                for row in range(0, len(cards), 3):
-                    cols_ = st.columns(3)
-                    for col_, (label_, png_) in zip(cols_, cards[row:row + 3]):
-                        with col_:
-                            st.image(png_, caption=label_)
-                            st.download_button("⬇️ PNG", png_, f"{row + cols_.index(col_) + 1:02d}_{safe_name(label_)}.png",
-                                               "image/png", key=f"card_{row}_{label_}")
-                import io as _io
-                import zipfile as _zf
-                zb = _io.BytesIO()
-                with _zf.ZipFile(zb, "w") as z_:
-                    for i_, (label_, png_) in enumerate(cards, 1):
-                        z_.writestr(f"{i_:02d}_{safe_name(label_)}.png", png_)
-                st.download_button("🗂 카드 전부 ZIP으로 받기", zb.getvalue(), f"{safe_name(pkw)}_카드.zip",
-                                   "application/zip", width="stretch")
+                thumb_png = make_magazine_thumbnail(thumb_title, bg_bytes, badge=thumb_badge, watermark=BLOG_ID or "noori_world")
             except Exception as e:
-                st.caption(f"이미지 카드를 만들지 못했어요: {e}")
-            if ipost.get("이미지기획"):
-                with st.expander("📋 이미지 기획표 (어떤 이미지를 어디에 넣을지)", expanded=True):
-                    rows_ = [[c.strip() for c in l.split("|")] for l in ipost["이미지기획"].splitlines() if "|" in l]
-                    if rows_:
-                        width_ = max(len(r) for r in rows_)
-                        heads_ = ["번호", "들어갈 소제목", "종류", "담을 내용", "구하는 법"][:width_]
-                        st.dataframe(pd.DataFrame([r + [""] * (width_ - len(r)) for r in rows_],
-                                                  columns=heads_ + [f"열{i}" for i in range(len(heads_), width_)]),
-                                     hide_index=True, width="stretch")
-                    else:
-                        st.markdown(ipost["이미지기획"])
+                thumb_png = None
+                th1.caption(f"썸네일을 만들지 못했어요: {e}")
+            with th1:
+                if thumb_png:
+                    st.image(thumb_png, caption="대표 썸네일 (블로그 대표 이미지로 설정하세요)")
+                    if not bg_bytes:
+                        st.caption("지금은 그라데이션 배경이에요. 사진을 올리거나 AI 배경을 만들면 클릭률이 더 좋아져요.")
+
+            # ② 카드: 기본은 요약 카드 1장, 섹션 카드는 골라서 1~2장만
+            card_lines = [l.strip(" -•·◾") for l in ipost.get("요약카드", "").splitlines() if l.strip(" -•·◾")]
+            sec = section_cards(strip_cites(ipost["본문"]))
+            sec_titles = [t_ for t_, _ in sec]
+            picked_sec = st.multiselect("추가할 섹션 카드 (1~2장만 고르면 충분해요)", sec_titles, max_selections=2,
+                                        key="pick_sec_cards")
+            cards = []
+            if thumb_png:
+                cards.append(("대표 썸네일", thumb_png))
+            try:
+                cards.append(("한눈에 요약", make_card("한눈에 보는 핵심 요약", card_lines or ["[요약카드 내용 없음]"], footer)))
+                for t_, lines_ in sec:
+                    if t_ in picked_sec:
+                        cards.append((t_, make_card(t_, lines_, footer)))
+            except Exception as e:
+                st.caption(f"카드를 만들지 못했어요: {e}")
+            moods = st.session_state.get("mood_imgs", {})
+            for i_, r_ in enumerate(plan_rows):
+                if moods.get(i_):
+                    cards.append((f"무드 사진 {r_['no'] or i_ + 1}", moods[i_]))
+
+            show_cards = cards[1:] if thumb_png else cards
+            for row_start in range(0, len(show_cards), 3):
+                cols_ = st.columns(3)
+                for offset, (col_, (label_, png_)) in enumerate(zip(cols_, show_cards[row_start:row_start + 3])):
+                    n_ = row_start + offset + (2 if thumb_png else 1)
+                    with col_:
+                        st.image(png_, caption=label_)
+                        st.download_button("⬇️ PNG", png_, f"{n_:02d}_{safe_name(label_)}.png", "image/png",
+                                           key=f"card_dl_{n_}_{safe_name(label_)}")
+            if thumb_png:
+                st.download_button("⬇️ 대표 썸네일 PNG", thumb_png, f"01_{safe_name(thumb_title)}.png", "image/png",
+                                   key="thumb_dl")
+            import io as _io
+            import zipfile as _zf
+            zb = _io.BytesIO()
+            with _zf.ZipFile(zb, "w") as z_:
+                for i_, (label_, png_) in enumerate(cards, 1):
+                    z_.writestr(f"{i_:02d}_{safe_name(label_)}.png", png_)
+            st.download_button(f"🗂 이미지 {len(cards)}장 전부 ZIP으로 받기", zb.getvalue(), f"{safe_name(pkw)}_이미지.zip",
+                               "application/zip", width="stretch", key="cards_zip")
+
+            # ③ 이미지 기획표 + 무드 사진 프롬프트·생성
+            if plan_rows:
+                with st.expander("📋 이미지 기획표 (사진·캡처·카드 배치)", expanded=True):
+                    st.dataframe(pd.DataFrame([{"번호": r["no"], "들어갈 소제목": r["where"], "종류": r["kind"],
+                                                "담을 내용": r["what"], "구하는 법": r["how"]} for r in plan_rows]),
+                                 hide_index=True, width="stretch")
+                    st.caption("공식 캡처는 예약 페이지·앱 화면을 캡처하고 이미지 아래에 '출처: ○○ 공식 홈페이지'를 꼭 적어주세요.")
+                    mood_rows = [(i_, r_) for i_, r_ in enumerate(plan_rows) if r_["prompt"]]
+                    if mood_rows:
+                        st.markdown("**🎨 무드 사진 만들기** — 프롬프트를 복사해 Gemini 앱에서 만들거나, 버튼으로 바로 생성해요.")
+                    for i_, r_ in mood_rows:
+                        mc1, mc2 = st.columns([3, 1])
+                        with mc1:
+                            st.caption(f"#{r_['no']} · {r_['where']} · {r_['what']}")
+                            st.code(r_["prompt"] + IMAGE_NEG, language=None, wrap_lines=True)
+                        with mc2:
+                            if st.button("🎨 생성", key=f"mood_gen_{i_}", width="stretch"):
+                                with st.spinner("만드는 중..."):
+                                    img_bytes, msg = generate_ai_image(r_["prompt"], img_key, img_model)
+                                if img_bytes:
+                                    moods[i_] = img_bytes
+                                    st.session_state["mood_imgs"] = moods
+                                    st.rerun()
+                                else:
+                                    st.info(msg)
+                            if moods.get(i_):
+                                st.image(moods[i_])
+                                st.download_button("⬇️ 받기", moods[i_], f"mood_{r_['no'] or i_ + 1}.png", "image/png",
+                                                   key=f"mood_dl_{i_}")
+            elif ipost.get("이미지기획"):
+                with st.expander("📋 이미지 기획표"):
+                    st.markdown(ipost["이미지기획"])
 
             st.markdown("#### 해시태그")
             st.code(ipost["해시태그"], language=None, wrap_lines=True)
