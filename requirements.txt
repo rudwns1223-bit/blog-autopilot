@@ -1,4 +1,5 @@
-streamlit>=1.40
+streamlit>=1.60
 requests
 pandas
 pillow
+streamlit-shadcn-ui>=1.1
