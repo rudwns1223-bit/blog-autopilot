@@ -11,7 +11,8 @@ import requests
 import streamlit as st
 
 from config import CATEGORY_SEEDS, FOOD_SEASON_SEEDS
-from domain.analyzer import already_written, score_row, used_keywords, vacancy_label, vacancy_stats
+from domain.analyzer import (VACANCY_EMPTY, VACANCY_MID, already_written, score_row, used_keywords, vacancy_label,
+                             vacancy_stats)
 from domain.demo import DEMO_TRENDS, demo_keywords
 from domain.writer import suggest_seeds
 from services.naver_api import blog_stats_parallel, datalab_growth, google_trends_kr, searchad_related
@@ -190,14 +191,24 @@ def render(cfg):
         s_n = int((df["등급"] == "S").sum())
         blue = int((pd.to_numeric(df["경쟁비율"], errors="coerce") < 1).sum())
         rising = int((pd.to_numeric(df["상승률"], errors="coerce") >= 1.2).sum())
-        empty_n = int((pd.to_numeric(df.get("빈집점수", pd.Series(dtype=float)), errors="coerce") >= 60).sum())
+        empty_n = int((pd.to_numeric(df.get("빈집점수", pd.Series(dtype=float)), errors="coerce") >= VACANCY_EMPTY).sum())
         badge_row([(f"S등급 {s_n}개", "default"), (f"블루오션 {blue}개", "secondary"),
                    (f"뜨는 중 {rising}개", "outline"), (f"빈집 {empty_n}개", "outline")], key="kw_badges")
+
+        if has_vac:
+            ages = pd.to_numeric(df["평균경과일"], errors="coerce").dropna()
+            if len(ages):
+                oldest = df.loc[pd.to_numeric(df["평균경과일"], errors="coerce").idxmax()]
+                st.caption(f"🏚 이번 목록 상위 10개 글의 평균 경과일: 짧게 {int(ages.min())}일 ~ 길게 {int(ages.max())}일 · "
+                           f"가장 오래된 글이 버티는 키워드는 **{oldest['키워드']}** (평균 {int(oldest['평균경과일'])}일). "
+                           + ("전부 '꽉 참'이면 이 동네 키워드는 최근 글(체험단 등)이 계속 올라오고 있다는 뜻이에요. "
+                              "더 좁은 메뉴·상황 키워드(예: '공릉 돈까스 혼밥')로 바꿔 보세요." if empty_n == 0 and
+                              (pd.to_numeric(df["빈집점수"], errors="coerce") < VACANCY_MID).all() else ""))
 
         st.subheader("📊 전체 키워드")
         st.caption("경쟁비율 = 블로그 문서수 ÷ 월간 검색량 (1 미만이면 검색 대비 글이 부족한 '블루오션') · "
                    "상승률 = 최근 7일 ÷ 이전 4주 검색 추이 (1.2 이상이면 뜨는 중) · "
-                   "빈집 점수 = 상위 10개 글의 평균 경과일 + 6개월 넘은 글 비율 (60 이상이면 '빈집': 오래된 글만 있어 새 글이 들어가기 쉬워요)")
+                   "빈집 점수 = 상위 10개 글의 평균 경과일(4개월이면 만점) + 3·6개월 넘은 글 비율 (55 이상 '빈집', 25 이상 '보통')")
         used = used_keywords(cfg.blog_id)
         df = df.copy()
         df["이미 씀"] = df["키워드"].apply(lambda k: ("✔ " + already_written(k, used)[:24]) if already_written(k, used) else "")
