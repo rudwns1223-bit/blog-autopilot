@@ -148,6 +148,7 @@ class Settings:
     img_model: str = IMAGE_MODELS[0]
     demo: bool = True
     blog_id: str = DEFAULT_BLOG_ID
+    blog_name: str = "누리월드"          # 카드·썸네일·워터마크에 보이는 블로그 이름
 
     @property
     def has_searchad(self) -> bool:

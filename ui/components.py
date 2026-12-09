@@ -288,7 +288,7 @@ def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra:
             with o3:
                 wm_on = st.checkbox("💧 워터마크", value=False, key=f"zip_wm_{key}",
                                     help="사진 오른쪽 아래에 반투명 블로그 ID를 넣어요.")
-            wm = get_cfg().blog_id
+            wm = get_cfg().blog_name
             if wm_on:
                 wm = st.text_input("워터마크 글자", wm, key=f"zip_wm_t_{key}")
             heic_n = sum(1 for f in files if is_heic(f.name))
@@ -498,7 +498,7 @@ def mobile_preview(post: dict, kw: str, files=None, key: str = ""):
         kpi_card("예상 스크롤 화면 수", f"약 {r['예상 화면 수']}화면", "휴대폰 한 화면 ≈ 17줄 기준", key=f"mob_k1_{key}")
     with k2:
         kpi_card("문단 평균 길이", f"{r['평균 줄 수']}줄", "2~4줄이 읽기 편해요", key=f"mob_k2_{key}")
-    embed_html(_phone_html(body_to_html(body, images=images), t_pick, cfg.blog_id or "my blog",
+    embed_html(_phone_html(body_to_html(body, images=images), t_pick, cfg.blog_name or "my blog",
                            post.get("해시태그", "")), height=760)
     if r["긴 문단"]:
         st.warning(f"휴대폰에서 6줄 넘는 문단 {len(r['긴 문단'])}개 — 1~2문장씩 나누면 이탈이 줄어요:\n\n"

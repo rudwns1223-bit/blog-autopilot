@@ -84,6 +84,25 @@ NAVER_ENDPOINTS = {
 }
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def probe_kind(cid: str, csec: str, preferred: str = "hub") -> tuple:
+    """키가 어느 쪽(API HUB / 개발자센터)에서 통하는지 블로그 검색 1건으로 확인 → (통하는 쪽 또는 "", {쪽: 결과})
+    고른 쪽이 401 등으로 막히면 다른 쪽을 시도해요. 15분 동안 결과를 기억해요."""
+    results = {}
+    for k in [preferred] + [x for x in ("hub", "legacy") if x != preferred]:
+        try:
+            r = requests.get(NAVER_ENDPOINTS[k]["blog"], params={"query": "맛집", "display": 1},
+                             headers=naver_headers(k, cid, csec), timeout=8)
+        except Exception as e:
+            results[k] = f"연결 실패 {type(e).__name__}"
+            continue
+        if r.status_code == 200:
+            results[k] = 200
+            return k, results
+        results[k] = r.status_code
+    return "", results
+
+
 def naver_headers(kind: str, cid: str, csec: str) -> dict:
     ep = NAVER_ENDPOINTS[kind]
     return {ep["id"]: cid, ep["secret"]: csec}

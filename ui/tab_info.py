@@ -10,7 +10,7 @@ import streamlit as st
 
 from config import IMAGE_NEG, INFO_TYPES
 from domain.demo import DEMO_SOURCES, demo_info_post
-from domain.parser import extract_tables, parse_image_plan, parse_post, section_cards, strip_cites
+from domain.parser import extract_tables, parse_image_plan, parse_post, section_cards, strip_cites, tidy_line
 from domain.prompts import INFO_PROMPT
 from domain.writer import section_image_prompts, write_post
 from services.llm import generate_ai_image
@@ -160,7 +160,7 @@ def render(cfg):
             font_notice()
             plan_rows = parse_image_plan(ipost.get("이미지기획", ""))
             mood_prompts = [r["prompt"] for r in plan_rows if r["prompt"]]
-            footer = f"{cfg.blog_id or 'noori_world'} · {date.today():%Y.%m.%d} 기준"
+            footer = f"{cfg.blog_name} · {date.today():%Y.%m.%d} 기준"
             title0 = (ipost["제목목록"] or [pkw])[0]
 
             # ① 매거진 썸네일
@@ -184,7 +184,7 @@ def render(cfg):
                     st.rerun()
             bg_bytes = bg_file.getvalue() if bg_file else st.session_state.get("thumb_bg_ai")
             try:
-                thumb_png = make_magazine_thumbnail(thumb_title, bg_bytes, badge=thumb_badge, watermark=cfg.blog_id or "noori_world")
+                thumb_png = make_magazine_thumbnail(thumb_title, bg_bytes, badge=thumb_badge, watermark=cfg.blog_name)
             except Exception as e:
                 thumb_png = None
                 th1.caption(f"썸네일을 만들지 못했어요: {e}")
@@ -195,7 +195,8 @@ def render(cfg):
                         st.caption("지금은 그라데이션 배경이에요. 사진을 올리거나 AI 배경을 만들면 클릭률이 더 좋아져요.")
 
             # ② 카드: 기본은 요약 카드 1장, 섹션 카드는 골라서 1~2장만
-            card_lines = [l.strip(" -•·◾") for l in ipost.get("요약카드", "").splitlines() if l.strip(" -•·◾")]
+            card_lines = [tidy_line(l.strip(" -•·◾"), 40) for l in ipost.get("요약카드", "").splitlines()
+                          if l.strip(" -•·◾")][:6]
             sec = section_cards(strip_cites(ipost["본문"]))
             sec_titles = [t_ for t_, _ in sec]
             picked_sec = st.multiselect("추가할 섹션 카드 (1~2장만 고르면 충분해요)", sec_titles, max_selections=2,
@@ -238,7 +239,7 @@ def render(cfg):
             if thumb_png:
                 cards.append(("대표 썸네일", thumb_png))
             try:
-                cards.append(("한눈에 요약", make_card("한눈에 보는 핵심 요약", card_lines or ["[요약카드 내용 없음]"], footer)))
+                cards.append(("한눈에 요약", make_card("한눈에 보는 핵심 요약",  card_lines or ["[요약카드 내용 없음]"], footer)))
                 for t_, lines_ in sec:
                     if t_ in picked_sec:
                         cards.append((t_, make_card(t_, lines_, footer, photo=sec_photos.get(t_))))

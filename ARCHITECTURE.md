@@ -15,6 +15,7 @@ blog-autopilot/
 │  ├─ prompts.py           모든 프롬프트 템플릿
 │  ├─ analyzer.py          키워드 점수, 품질검사, 유사 문장, 체험단 검사, 발행 준비도, 팩트체크 보조
 │  ├─ parser.py            AI 답 → 원고 구조, 표·카드 내용 추출, 발행용 HTML
+│  ├─ hunter.py            🏚 주제 하나 → 빈집 키워드 자동 탐색 (연관어 2단계 확장 + 상위 글 조사 + 기회 점수)
 │  ├─ writer.py            AI 작업 흐름 (생성·검수·제목·시드·인터뷰·체험단·섹션 사진·자동 확인)
 │  └─ demo.py              데모 데이터
 ├─ ui/
@@ -65,7 +66,7 @@ blog-autopilot/
 ### Phase 2 — 맛집 파워블로거 킬러 기능 6종 (완료)
 | 기능 | 변경 내용 | 파일 |
 |---|---|---|
-| 빈집 분석 | 문서수 조회를 `display=10`으로 바꿔 **같은 호출 수로** 상위 10개 `postdate`까지 받음 → `vacancy_stats()` 평균 경과일·6개월+ 노후 비율·빈집 점수(60×노후비율 + 40×min(평균/365,1)) → 표 4열·TOP5 카드·배지·'빈집 점수' 정렬 | services/naver_api.py `blog_stats_parallel`, domain/analyzer.py, ui/tab_discover.py |
+| 빈집 분석 · 시드 | 문서수 조회를 `display=10`으로 바꿔 **같은 호출 수로** 상위 10개 `postdate`까지 받음 → `vacancy_stats()` 평균 경과일·6개월+ 노후 비율·제목에 키워드가 없는 비율 40 + 평균 경과일(120일=35) + 3개월+ 비율 25 → 빈집 점수(50↑ 빈집·25↑ 보통), 키워드별 상위 10개 글 근거 표 → 표·TOP5 카드·배지·'빈집 점수' 정렬. 시드는 지역+상황 분리(`split_region`, 공릉배달→공릉+배달) 후 짧은 조합 + 이번 달 음식만(`build_seeds`), 🎄 시즌 표시 | services/naver_api.py `blog_stats_parallel`, domain/analyzer.py, ui/tab_discover.py |
 | 사진 파이프라인 | HEIC/HEIF 업로드(pillow-heif 있으면 자동 등록, 없으면 안내), EXIF 촬영 시각순 정렬 토글, ZIP 옵션: GPS 삭제(기본 켬)·966px(기본 켬)·워터마크. HEIC는 ZIP에서 JPG로 변환 | services/media.py `process_photo` `sort_by_shot_time`, ui/tab_review.py, ui/components.py |
 | 영수증·메뉴판 추출 | 비전 AI가 영수증·메뉴판·간판만 읽어 JSON → 가게 이름·먹은 메뉴(수량·가격)·총액·주소·전화·영업시간. 이미 적은 칸은 덮어쓰지 않음 | domain/prompts.py `RECEIPT_PROMPT`, domain/writer.py `extract_receipt` `receipt_to_fields` |
 | 동적 말투 프로필 | 사이드바에서 블로그 ID 입력 → RSS 최근 10~20편 → 예문 없는 추상 규칙 저장(`data.profile`), 두 글쓰기 탭이 자동 사용. 유사 문장 검사는 보관함 발행 글 + 내 RSS 최근 글 + (누리 블로그일 때만) 예전 원문, 겹친 글 제목까지 표시 | ui/sidebar.py, domain/analyzer.py `reference_docs` `copy_matches`, services/storage.py `load_profile` |
@@ -79,3 +80,13 @@ blog-autopilot/
 | 제목 CTR 진단 | 제목 후보마다 24자 컷라인(뒤쪽 흐리게), 키워드 앞배치, 숫자 포함, 광고성 금칙어 배지 + 100점 점수 + 👑 추천. 제목 프롬프트도 '키워드로 시작·핵심은 앞 24자·20~30자'로 맞춤 | domain/analyzer.py `title_ctr`, ui/components.py `title_panel`, domain/prompts.py |
 | 스마트에디터 ONE 복사 옵션 | ① 깔끔 서식(p·b·br·a만, 기본값) / 꾸민 서식 ② 사진 자리 표시 빼고 복사 ③ #️⃣ 해시태그 원클릭 복사. 복사 HTML의 링크는 클릭 가능 | domain/parser.py `body_to_html(clean=…)` `strip_photo_marks`, ui/components.py `copy_text_button` |
 | 배포 패키지 | requirements.txt 최소 버전 지정(pillow-heif 포함), packages.txt(fonts-nanum), README.md 배포·키·문제 해결 안내, 운영 가이드 탭 갱신 | requirements.txt, packages.txt, README.md, ui/tab_guide.py |
+
+### 추가 — 🏚 빈집 키워드 자동 찾기
+| 단계 | 내용 |
+|---|---|
+| ① 상위 글 제목 | 주제 그대로 검색한 상위 10개 제목에서 자주 나오는 메뉴·상황 단어(2회 이상) → '지명 + 단어' 롱테일 후보 |
+| ② 연관어 확장 | 검색광고: 주제·'지명+맛집/역/동'(지명 단독은 다른 뜻으로 읽혀 쓰지 않음) → 연관어 중 검색량 상위 5개 + 제목 단어 조합 5개로 한 번 더 (최대 3회 호출) |
+| ③ 후보 | 지명 포함 + 최소 검색량 이상 + 다른 뜻 단어(휴가·보양식·부동산 등) 제외 + AI 관련성 검수(1회), 주제 자체 제외, 최대 40개 (키 없으면 제목 단어 + 상황 단어 20개 조합) |
+| ④ 조사 | 후보마다 블로그 상위 10개 글 작성일·제목·문서수 (5개씩 병렬) |
+| ⑤ 기회 점수 | 빈집 점수 55% + 경쟁 낮음(문서수÷검색량, 로그) 25% + 검색량(로그) 20%, 이유 문장·근거 표·CSV, 글쓰기 탭으로 바로 보내기 |
+| 화면 | 주제 발굴 탭 기본 화면: 쓰기 좋은 키워드 5개 카드(쉬운 이유 + 바로 쓰기 버튼), 숫자·근거는 '자세히 보기', 시드 방식은 '고급' 토글 |

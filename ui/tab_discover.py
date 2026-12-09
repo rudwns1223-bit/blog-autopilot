@@ -107,7 +107,13 @@ def _hunter_section(cfg):
     if res.get("interpretation"):
         st.caption(f"📍 {res['interpretation']}")
     if not rows:
-        st.warning("조사할 키워드를 찾지 못했어요. '하계역 맛집'처럼 역·동 이름을 붙이거나, ⚙️에서 최소 검색량을 낮춰 보세요.")
+        notes_txt = " ".join(res.get("notes", []))
+        if any(c in notes_txt for c in ("401", "403", "Unauthorized")):
+            st.error("네이버 검색 키 인증에 실패해서(401) 상위 글을 조사하지 못했어요. 사이드바 '🔑 네이버 검색·데이터랩'에서 "
+                     "Client ID·Secret과 '키를 어디서 받았나요?'를 확인해 주세요. (키가 맞으면 다음부터 자동으로 맞춰져요)")
+        else:
+            st.warning(f"조사할 키워드를 찾지 못했어요. '{res['topic'].split()[0]}역 맛집'처럼 역·동 이름을 붙이거나, "
+                       "⚙️에서 최소 검색량을 낮춰 보세요.")
         for n_ in res.get("notes", []):
             st.caption("ℹ️ " + n_)
         return

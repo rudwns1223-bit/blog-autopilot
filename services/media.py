@@ -123,6 +123,34 @@ def font_status() -> tuple:
     return bool(p), p
 
 
+@functools.lru_cache(maxsize=8)
+def _role_path(role: str) -> str:
+    """역할별 폰트: title=ExtraBold · body=Bold · pen=손글씨(나눔펜). 없으면 기본 한글 폰트"""
+    want = {"title": ("extrabold",), "body": ("gothic-bold", "gothicbold"), "pen": ("penscript", "pen")}[role]
+    if ASSET_FONT_DIR.is_dir():
+        for p in sorted(ASSET_FONT_DIR.iterdir()):
+            n = p.name.lower().replace("_", "-")
+            if p.suffix.lower() in (".ttf", ".otf") and any(w in n for w in want):
+                return str(p)
+    if role == "body":
+        for sp in SYSTEM_FONTS:
+            if "Bold" in sp and "Extra" not in sp and Path(sp).exists():
+                return sp
+    return _font_path()
+
+
+@functools.lru_cache(maxsize=64)
+def _rfont(role: str, size: int):
+    from PIL import ImageFont
+    p = _role_path(role)
+    if p:
+        try:
+            return ImageFont.truetype(p, size)
+        except OSError:
+            pass
+    return _font(size)
+
+
 @functools.lru_cache(maxsize=48)
 def _font(size: int):
     from PIL import ImageFont
@@ -175,73 +203,123 @@ def _hex(h: str) -> tuple:
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
 
+def _wrap_balanced(draw, text: str, font, width: int, max_rows: int = 2) -> list:
+    """2줄로 넘어갈 때 아랫줄에 한 단어만 덩그러니 남지 않게 폭을 줄여 고르게 나눠요"""
+    rows = _wrap(draw, text, font, width)
+    if len(rows) == 2 and draw.textlength(rows[1], font=font) < width * 0.35:
+        for ratio in (0.85, 0.75, 0.65):
+            alt = _wrap(draw, text, font, int(width * ratio))
+            if len(alt) == 2:
+                rows = alt
+            else:
+                break
+    return rows[:max_rows]
+
+
+def _split_value(line: str) -> tuple:
+    """'스타벅스 · 45,000원~' → ('스타벅스', '45,000원~') · 값이 없으면 (줄, '')"""
+    if " · " in line:
+        name, _, val = line.rpartition(" · ")
+        if re.search(r"\d", val) and len(val) <= 16:
+            return name.strip(), val.strip()
+    return line, ""
+
+
 @st.cache_data(show_spinner=False, max_entries=64)
-def make_card(title: str, lines: list, footer: str, thumbnail: bool = False, photo: bytes = None) -> bytes:
-    """에디토리얼 인포그래픽 카드 1080×1080: 크림 바탕 + 둥근 흰 카드 + 그림자 + 포인트 바 + 번호 배지
-    photo를 주면 카드 위쪽에 사진을 넣어요 (섹션 카드용)"""
+def make_card(title: str, lines: list, footer: str, thumbnail: bool = False, photo: bytes = None,
+              label: str = "") -> bytes:
+    """블로거 노트 느낌 정리 카드 (가로 1080, 세로는 내용에 맞춤)
+    모눈 종이 + 마스킹테이프 + 손글씨 라벨 + 형광펜 제목 · 가격/날짜는 메뉴판처럼 오른쪽 정렬, 체크리스트는 손그림 체크박스
+    photo를 주면 종이 위쪽에 사진을 붙여요 (섹션 카드용)"""
     if thumbnail:
         return make_magazine_thumbnail(title, None, footer)
-    from PIL import Image, ImageDraw, ImageFilter
+    from PIL import Image, ImageDraw, ImageOps
     W = 1080
-    bg, card, line_c = _hex(C["bg"]), (255, 253, 248), _hex(C["line"])
+    bg = _hex(C["bg"])
+    paper = (255, 252, 246)
     ink, accent, quiet = _hex(C["ink"]), _hex(C["accent"]), _hex(C["muted"])
-    img = Image.new("RGB", (W, W), bg)
+    f_title, f_body, f_val = _rfont("title", 62), _rfont("body", 42), _rfont("title", 42)
+    f_pen, f_foot = _rfont("pen", 46), _rfont("pen", 38)
+    is_check = "체크" in title or (lines and all(" · " not in l for l in lines))
+    items = [_split_value(l) for l in lines[:6]]
+    label = label or ("까먹지 말기!" if is_check else "한눈에 정리!")
 
-    # 내용 높이를 먼저 재서 카드 크기를 맞추고 가운데 배치 (아래가 휑하지 않게)
-    m = 64
-    probe = ImageDraw.Draw(img)
-    t_rows = len(_wrap(probe, title, _font(60), W - 2 * m - 112)[:2])
-    l_rows = [len(_wrap(probe, ln, _font(42), W - 2 * m - 112 - 76)[:2]) for ln in lines[:5]]
-    content_h = 70 + 44 + 76 * t_rows + 18 + 44 + sum(54 * r + 34 for r in l_rows) + 40
-    photo_h = 0
-    if photo:
-        photo_h = max(220, min(380, (W - 160) - content_h))     # 남는 공간만큼 사진 높이
-        content_h += photo_h
-    card_h = max(min(content_h, W - 160), 560)
-    top = (W - 70 - card_h) // 2
-    bottom = top + card_h
-    shadow = Image.new("RGBA", (W, W), (0, 0, 0, 0))
-    ImageDraw.Draw(shadow).rounded_rectangle([m + 4, top + 14, W - m + 4, bottom + 14], 36, fill=(59, 47, 39, 55))
-    img.paste(shadow.filter(ImageFilter.GaussianBlur(18)), (0, 0), shadow.filter(ImageFilter.GaussianBlur(18)))
-    mask = Image.new("L", (W, W), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([m, top, W - m, bottom], 36, fill=255)
-    layer = Image.new("RGB", (W, W), card)
+    mx, pad = 56, 70                                  # 종이 바깥 여백, 종이 안쪽 여백
+    x0, x1 = mx + pad, W - mx - pad
+    probe = ImageDraw.Draw(Image.new("RGB", (10, 10)))
+    title_rows = _wrap_balanced(probe, title, f_title, x1 - x0)
+    plan = []
+    for name, val in items:
+        if val:
+            vw = probe.textlength(val, font=f_val)
+            rows = _wrap_balanced(probe, name, f_body, int(x1 - x0 - vw - 60))
+        else:
+            rows = _wrap_balanced(probe, name, f_body, x1 - x0 - 70)
+        plan.append((rows, val))
+    photo_h = 360 if photo else 0
+    h = 90 + photo_h + 64 + 84 * len(title_rows) + 46 + sum(58 * len(r) + 30 for r, _ in plan) + 110
+    H = max(h + 2 * mx, 700)
+    img = Image.new("RGB", (W, H), bg)
+    d = ImageDraw.Draw(img)
+    top, bottom = mx, H - mx
+    # 종이 (살짝 들뜬 그림자) + 모눈 점
+    d.rectangle([mx + 8, top + 10, W - mx + 8, bottom + 10], fill=(232, 222, 205))
+    d.rectangle([mx, top, W - mx, bottom], fill=paper)
+    for gy in range(top + 34, bottom - 10, 36):
+        for gx in range(mx + 30, W - mx - 10, 36):
+            d.point((gx, gy), fill=(232, 222, 206))
+    y = top + 90
     if photo:
         try:
-            from PIL import ImageOps
-            import io as _io
-            ph = ImageOps.exif_transpose(Image.open(_io.BytesIO(photo))).convert("RGB")
-            ph = ImageOps.fit(ph, (W - 2 * m, photo_h), method=Image.LANCZOS)
-            layer.paste(ph, (m, top))
+            ph = ImageOps.exif_transpose(Image.open(io.BytesIO(photo))).convert("RGB")
+            ph = ImageOps.fit(ph, (x1 - x0 + 40, photo_h), method=Image.LANCZOS)
+            img.paste(ph, (x0 - 20, top + 40))
+            d.rectangle([x0 - 20, top + 40, x1 + 20, top + 40 + photo_h], outline=(255, 255, 255), width=8)
         except Exception:
-            ImageDraw.Draw(layer).rectangle([m, top, W - m, top + photo_h], fill=_hex(C["sand"]))
-        ImageDraw.Draw(layer).rectangle([m, top + photo_h, W - m, top + photo_h + 10], fill=accent)
-    else:
-        ImageDraw.Draw(layer).rectangle([m, top, W - m, top + 16], fill=accent)   # 상단 포인트 바 (모서리 안쪽)
-    img.paste(layer, (0, 0), mask)
+            d.rectangle([x0 - 20, top + 40, x1 + 20, top + 40 + photo_h], fill=_hex(C["sand"]))
+        y = top + 40 + photo_h + 50
+    # 마스킹테이프 (반투명, 살짝 기울임)
+    tape = Image.new("RGBA", (260, 64), (0, 0, 0, 0))
+    ImageDraw.Draw(tape).rectangle([0, 0, 260, 64], fill=(*_hex(C["accent_soft"]), 215))
+    tape = tape.rotate(-4, expand=True, resample=Image.BICUBIC)
+    img.paste(tape, (W // 2 - tape.width // 2, top - 30), tape)
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle([m, top, W - m, bottom], 36, outline=line_c, width=2)
-
-    x0, y = m + 56, top + 70 + photo_h - (20 if photo else 0)
-    d.text((x0, y), "SUMMARY", font=_font(26), fill=accent)
-    y += 44
-    for r in _wrap(d, title, _font(60), W - 2 * m - 112)[:2]:
-        d.text((x0, y), r, font=_font(60), fill=ink)
-        y += 76
-    y += 18
-    d.line([(x0, y), (W - m - 56, y)], fill=line_c, width=3)
-    y += 44
-    f_line, f_num = _font(42), _font(30)
-    for i, ln in enumerate(lines[:5], 1):
-        d.ellipse([x0, y + 2, x0 + 52, y + 54], fill=accent)
-        d.text((x0 + 26, y + 28), str(i), font=f_num, fill=(255, 255, 255), anchor="mm")
-        rows = _wrap(d, ln, f_line, W - 2 * m - 112 - 76)[:2]
+    # 손글씨 라벨
+    d.text((x0, y), label, font=f_pen, fill=accent)
+    y += 64
+    # 제목 + 형광펜
+    for r in title_rows:
+        tw = d.textlength(r, font=f_title)
+        hl = Image.new("RGBA", (int(tw) + 24, 30), (*_hex("#F7C9A9"), 150))
+        img.paste(hl, (x0 - 10, y + 44), hl)
+        d = ImageDraw.Draw(img)
+        d.text((x0, y), r, font=f_title, fill=ink)
+        y += 84
+    y += 46
+    # 항목
+    for rows, val in plan:
+        if is_check and not val:
+            bx, by = x0, y + 8
+            d.rounded_rectangle([bx, by, bx + 36, by + 36], 6, outline=accent, width=4)
+            d.line([(bx + 7, by + 18), (bx + 16, by + 29), (bx + 42, by - 4)], fill=accent, width=6, joint="curve")
+            tx = x0 + 70
+        elif not val:
+            d.ellipse([x0 + 6, y + 22, x0 + 20, y + 36], fill=accent)
+            tx = x0 + 40
+        else:
+            tx = x0
         for j, r in enumerate(rows):
-            d.text((x0 + 76, y + 6 + j * 54), r, font=f_line, fill=ink)
-        y += 54 * len(rows) + 34
-        if i < min(len(lines), 5):
-            d.line([(x0 + 76, y - 18), (W - m - 56, y - 18)], fill=(240, 232, 218), width=2)
-    d.text((W // 2, min(bottom + 56, W - 40)), footer, font=_font(30), fill=quiet, anchor="mm")
+            d.text((tx, y + j * 58), r, font=f_body, fill=ink)
+        if val:
+            vw = d.textlength(val, font=f_val)
+            vy = y + (len(rows) - 1) * 58
+            name_end = tx + d.textlength(rows[-1], font=f_body) + 18
+            for dx in range(int(name_end), int(x1 - vw - 18), 16):       # 점선 리더 (메뉴판처럼)
+                d.ellipse([dx, vy + 34, dx + 4, vy + 38], fill=(214, 198, 176))
+            d.text((x1 - vw, vy), val, font=f_val, fill=accent)
+        y += 58 * len(rows) + 30
+    # 손글씨 서명
+    d.text((x1, bottom - 46), footer.replace(" · ", "  |  "), font=f_foot, fill=quiet, anchor="rs")   # 손글씨 폰트엔 '·'가 없어요
     return _png(img)
 
 
@@ -279,7 +357,7 @@ def _square(bg_bytes: bytes):
 
 @st.cache_data(show_spinner=False, max_entries=32)
 def make_magazine_thumbnail(title: str, bg_bytes: bytes = None, footer: str = "", badge: str = "",
-                            watermark: str = "noori_world") -> bytes:
+                            watermark: str = "누리월드") -> bytes:
     """매거진형 대표 썸네일: 사진(없으면 그라데이션) + 하단 어두운 그라데이션 + 흰 제목 3줄 + 배지 + 워터마크"""
     from PIL import Image, ImageDraw
     W = 1080

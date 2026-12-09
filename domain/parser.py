@@ -34,6 +34,22 @@ def short(text: str, n: int) -> str:
     return (cut if len(cut) >= n // 2 else text[:n]).strip()
 
 
+def tidy_line(text: str, limit: int = 40) -> str:
+    """카드용 문장 다듬기: '…를 미리 확인하세요' → '… 확인', 너무 길면 쉼표 앞에서 끊고 '…'
+    (글자 수로 중간을 자르지 않아요 — 카드에서 2줄까지 줄바꿈해요)"""
+    t = re.sub(r"\*\*|\[\d+\]|\[✍️[^\]]*\]", "", text or "").strip()
+    t = re.sub(r"(확인|체크|준비|예약|문의|추천|이용)(?:해\s?두세요|해\s?주세요|하세요|해요|하기|하는\s?게\s?좋아요|하시길|"
+               r"하시는\s?걸\s?추천해요|필수)[.!~]*$", r"\1", t)
+    t = re.sub(r"(챙기|챙겨)(?:세요|\s?주세요|\s?두세요|요)[.!~]*$", "챙기기", t)
+    t = re.sub(r"(하는\s?게\s?좋아요|하는\s?것이\s?좋아요|하시면\s?돼요|하세요|해\s?주세요|해요|좋아요|이에요|예요|입니다|"
+               r"됩니다|돼요)[.!~]*$", "", t)
+    t = re.sub(r"\s+", " ", t).strip(" ,.")
+    if len(t) > limit:
+        head = re.split(r",\s|\s-\s|;\s", t)[0]
+        t = head if 8 <= len(head) <= limit else short(t, limit - 1) + "…"
+    return t
+
+
 def parse_image_plan(text: str) -> list:
     """===이미지기획=== → [{no, where, kind, what, how, prompt}] (영문 프롬프트는 무드 사진·썸네일만)"""
     rows = []
@@ -73,7 +89,7 @@ def section_cards(body: str) -> list:
             continue
         if t.startswith("◾"):
             name = re.sub(r"\s*\(.*?\)", "", t.lstrip("◾ ").replace("**", "")).strip()
-            lines.append(short(name, 16))
+            lines.append(tidy_line(name, 22))
         elif t.startswith(("· 가격", "- 가격", "· 예약 마감", "- 예약 마감")) and lines and " · " not in lines[-1]:
             prices = re.findall(r"\d[\d,]*\s?원", t)
             if prices:
@@ -84,7 +100,7 @@ def section_cards(body: str) -> list:
                 if m_:
                     lines[-1] += f" · {m_.group(0)} 마감"
         elif re.match(r"^(\d+\.|☑|-|·)\s?", t) and title == "방문 전 체크리스트":
-            lines.append(short(re.sub(r"^(\d+\.|☑|-|·)\s?", "", t), 20))
+            lines.append(tidy_line(re.sub(r"^(\d+\.|☑|-|·)\s?", "", t), 40))
     flush()
     return out[:6]
 
