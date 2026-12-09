@@ -27,6 +27,135 @@ import streamlit as st
 st.set_page_config(page_title="블로그 오토파일럿", page_icon="📝", layout="wide")
 
 # ════════════════════════════════════════════════════════════════
+# 디자인: noori_world 블로그 톤 — 따뜻한 크림 + 테라코타
+# ════════════════════════════════════════════════════════════════
+try:
+    import streamlit_shadcn_ui as ui   # shadcn/ui 컴포넌트 (없으면 아래 HTML 카드로 대신)
+    HAS_SHADCN = True
+except Exception:
+    ui = None
+    HAS_SHADCN = False
+
+C = {"bg": "#FAF5EC", "surface": "#FFFDF8", "sand": "#F3EADB", "line": "#E8DCC8", "ink": "#3B2F27",
+     "muted": "#8A7765", "accent": "#C8693F", "accent_soft": "#F6E3D6", "olive": "#6B8E4E"}
+
+st.markdown(f"""
+<style>
+@import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css');
+html, body, [class*="st-"], .stApp, button, input, textarea, select {{
+  font-family: 'Pretendard Variable', Pretendard, -apple-system, sans-serif !important;
+}}
+[data-testid="stIconMaterial"], .material-symbols-rounded, [class*="material-symbols"] {{
+  font-family: 'Material Symbols Rounded' !important;
+}}
+.stApp {{ background: {C['bg']}; color: {C['ink']}; }}
+.block-container {{ padding-top: 2.2rem; max-width: 1280px; }}
+header[data-testid="stHeader"] {{ background: transparent; }}
+
+/* shadcn 컴포넌트 색을 블로그 톤으로 */
+.stBidiComponentIsolated {{
+  --background:{C['bg']}; --foreground:{C['ink']}; --card:{C['surface']}; --card-foreground:{C['ink']};
+  --popover:{C['surface']}; --popover-foreground:{C['ink']};
+  --primary:{C['accent']}; --primary-foreground:#fff; --secondary:{C['sand']}; --secondary-foreground:#5A4636;
+  --muted:{C['sand']}; --muted-foreground:{C['muted']}; --accent:{C['accent_soft']}; --accent-foreground:{C['ink']};
+  --border:{C['line']}; --input:{C['line']}; --ring:{C['accent']}; --radius:14px;
+  --font-sans:'Pretendard Variable', Pretendard, sans-serif;
+}}
+
+/* 사이드바 */
+section[data-testid="stSidebar"] {{ background: {C['sand']}; border-right: 1px solid {C['line']}; }}
+
+/* 탭: 알약 모양 */
+.stTabs [role="tablist"] {{ gap: 6px; background: {C['sand']}; padding: 6px; border-radius: 999px;
+  width: fit-content; border: none; }}
+.stTabs [role="tab"] {{ border-radius: 999px; padding: 8px 18px; color: {C['muted']}; font-weight: 600; border: none; }}
+.stTabs [role="tab"][aria-selected="true"] {{ background: {C['surface']}; box-shadow: 0 1px 3px rgba(59,47,39,.10); }}
+.stTabs [role="tab"][aria-selected="true"] p {{ color: {C['accent']}; font-weight: 700; }}
+.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] {{ display: none; }}
+.stTabs [role="tab"]::after, .stTabs [role="tab"]::before {{ display: none !important; }}
+.stTabs [role="tab"] {{ border-bottom: none !important; box-shadow: none; }}
+.stTabs [role="tab"][aria-selected="true"] {{ box-shadow: 0 1px 3px rgba(59,47,39,.10) !important; }}
+
+/* 버튼 */
+.stButton > button, .stDownloadButton > button, .stFormSubmitButton > button {{
+  border-radius: 12px; border: 1px solid {C['line']}; background: {C['surface']}; color: {C['ink']};
+  font-weight: 600; transition: all .15s ease;
+}}
+.stButton > button:hover, .stDownloadButton > button:hover {{ border-color: {C['accent']}; color: {C['accent']}; }}
+.stButton > button[kind="primary"], .stFormSubmitButton > button[kind="primary"] {{
+  background: {C['accent']}; border-color: {C['accent']}; color: #fff; box-shadow: 0 2px 8px rgba(200,105,63,.25);
+}}
+.stButton > button[kind="primary"]:hover {{ background: #B45B34; color: #fff; }}
+
+/* 입력칸 */
+.stTextInput input, .stTextArea textarea, .stNumberInput input, [data-baseweb="select"] > div {{
+  background: {C['surface']} !important; border-radius: 10px !important;
+}}
+[data-testid="stFileUploaderDropzone"] {{ background: {C['surface']}; border: 1.5px dashed {C['line']}; border-radius: 14px; }}
+
+/* 카드형 묶음: 펼치기, 테두리 컨테이너, 폼 */
+[data-testid="stExpander"] details, [data-testid="stForm"] {{
+  background: {C['surface']}; border: 1px solid {C['line']} !important; border-radius: 14px;
+}}
+[data-testid="stVerticalBlockBorderWrapper"] {{ border-radius: 14px; }}
+
+/* 원고 복사 박스 */
+[data-testid="stCode"] pre, .stCode pre {{
+  background: {C['surface']} !important; border: 1px solid {C['line']}; border-radius: 12px;
+  font-family: 'Pretendard Variable', Pretendard, sans-serif !important; line-height: 1.8;
+}}
+[data-testid="stCode"] code {{ font-family: inherit !important; color: {C['ink']}; }}
+
+/* 알림 상자 */
+[data-testid="stAlert"] {{ border-radius: 12px; }}
+
+/* 제목 */
+h1, h2, h3, h4 {{ color: {C['ink']}; letter-spacing: -0.02em; }}
+h4 {{ font-weight: 700; margin-top: 1.2rem; }}
+
+/* 헤더 */
+.np-hero {{ display:flex; align-items:center; justify-content:space-between; gap:16px;
+  background: linear-gradient(135deg, {C['surface']} 0%, {C['accent_soft']} 100%);
+  border:1px solid {C['line']}; border-radius:20px; padding:22px 28px; margin-bottom:18px; }}
+.np-hero h1 {{ font-size:1.9rem; font-weight:800; margin:0; padding:0; }}
+.np-hero p {{ margin:6px 0 0; color:{C['muted']}; font-size:.95rem; }}
+.np-chip {{ display:inline-block; background:{C['surface']}; border:1px solid {C['line']}; color:{C['accent']};
+  border-radius:999px; padding:4px 12px; font-size:.8rem; font-weight:700; white-space:nowrap; }}
+.np-card {{ background:{C['surface']}; border:1px solid {C['line']}; border-radius:14px; padding:14px 16px; height:100%; }}
+.np-card .l {{ color:{C['muted']}; font-size:.8rem; }}
+.np-card .v {{ font-size:1.15rem; font-weight:800; margin:4px 0; color:{C['ink']}; }}
+.np-card .d {{ color:{C['muted']}; font-size:.8rem; }}
+.np-status {{ display:flex; flex-direction:column; gap:6px; font-size:.88rem; }}
+.np-dot {{ display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:8px; }}
+</style>
+""", unsafe_allow_html=True)
+
+
+def kpi_card(label: str, value, desc: str = "", key: str = None):
+    """shadcn 지표 카드 (패키지가 없으면 같은 모양의 HTML 카드)"""
+    if HAS_SHADCN:
+        try:
+            ui.metric_card(label, str(value), description=desc or None, key=key, size="sm")
+            return
+        except Exception:
+            pass
+    st.markdown(f'<div class="np-card"><div class="l">{html.escape(label)}</div>'
+                f'<div class="v">{html.escape(str(value))}</div><div class="d">{html.escape(desc)}</div></div>',
+                unsafe_allow_html=True)
+
+
+def badge_row(items: list, key: str = None):
+    """[(텍스트, 'default'|'secondary'|'outline'|'destructive')] 배지 줄"""
+    if HAS_SHADCN:
+        try:
+            ui.badges(items, key=key)
+            return
+        except Exception:
+            pass
+    st.markdown(" ".join(f'<span class="np-chip">{html.escape(t)}</span>' for t, _ in items), unsafe_allow_html=True)
+
+
+# ════════════════════════════════════════════════════════════════
 # 0. 설정값 · 시즌 시드
 # ════════════════════════════════════════════════════════════════
 
@@ -849,7 +978,7 @@ def make_card(title: str, lines: list, footer: str, thumbnail: bool = False) -> 
     from PIL import Image, ImageDraw
     import io
     W = 1080
-    bg, ink, accent, quiet = (250, 246, 238), (40, 36, 32), (214, 93, 60), (140, 130, 120)
+    bg, ink, accent, quiet = (250, 245, 236), (59, 47, 39), (200, 105, 63), (138, 119, 101)
     img = Image.new("RGB", (W, W), bg)
     d = ImageDraw.Draw(img)
     d.rectangle([0, 0, W, 18], fill=accent)
@@ -1054,9 +1183,12 @@ with st.sidebar:
 
     st.divider()
     st.caption("연결 상태")
-    st.write(("🟢" if has_searchad else "⚪") + " 검색량(검색광고)")
-    st.write(("🟢" if has_naver else "⚪") + " 문서수·트렌드(네이버 검색)")
-    st.write(("🟢" if has_ai else "⚪") + " AI 원고")
+    _dot = lambda ok: f'<span class="np-dot" style="background:{C["olive"] if ok else C["line"]}"></span>'
+    st.markdown(
+        '<div class="np-status">'
+        f'<div>{_dot(has_searchad)}검색량 (검색광고)</div>'
+        f'<div>{_dot(has_naver)}문서수·트렌드 (네이버 검색)</div>'
+        f'<div>{_dot(has_ai)}AI 원고 ({provider})</div></div>', unsafe_allow_html=True)
     demo = st.toggle("데모 모드 (가짜 데이터)", value=not (has_searchad or has_ai))
     if demo:
         st.info("데모 모드: 화면 흐름만 확인용이에요. 숫자는 실제 값이 아닙니다.")
@@ -1066,8 +1198,10 @@ with st.sidebar:
 # 6. 메인 화면
 # ════════════════════════════════════════════════════════════════
 
-st.title("📝 블로그 오토파일럿")
-st.caption("검색은 많고 경쟁은 적은 키워드를 찾고 → 내 경험을 넣어 네이버용 원고 초안까지")
+st.markdown(
+    '<div class="np-hero"><div><h1>📝 블로그 오토파일럿</h1>'
+    '<p>검색은 많고 경쟁은 적은 키워드를 찾고, 내 경험과 사진으로 네이버용 원고까지</p></div>'
+    '<span class="np-chip">noori_world</span></div>', unsafe_allow_html=True)
 
 tab1, tab2, tab_info, tab3 = st.tabs(["🔥 1. 주제 발굴", "✍️ 2. 방문 후기", "📚 3. 정보성 글", "📌 운영 가이드"])
 
@@ -1222,12 +1356,16 @@ with tab1:
     if df is not None and not df.empty:
         st.subheader("🏆 오늘의 추천 TOP 5")
         cols = st.columns(5)
-        for col, (_, r) in zip(cols, df.head(5).iterrows()):
-            with col, st.container(border=True):
-                st.caption(f"{r['등급']}등급 · {r['점수']}점")
-                st.markdown(f"**{r['키워드']}**")
+        for i, (col, (_, r)) in enumerate(zip(cols, df.head(5).iterrows())):
+            with col:
                 trend = f" · 상승 {r['상승률']}배" if pd.notna(r["상승률"]) else ""
-                st.caption(f"월 검색 {r['월간검색량']:,}{trend}")
+                kpi_card(f"{r['등급']}등급 · {r['점수']}점", r["키워드"],
+                         f"월 검색 {r['월간검색량']:,}{trend}", key=f"top5_{i}")
+        s_n = int((df["등급"] == "S").sum())
+        blue = int((pd.to_numeric(df["경쟁비율"], errors="coerce") < 1).sum())
+        rising = int((pd.to_numeric(df["상승률"], errors="coerce") >= 1.2).sum())
+        badge_row([(f"S등급 {s_n}개", "default"), (f"블루오션 {blue}개", "secondary"),
+                   (f"뜨는 중 {rising}개", "outline")], key="kw_badges")
 
         st.subheader("📊 전체 키워드")
         st.caption("경쟁비율 = 블로그 문서수 ÷ 월간 검색량 (1 미만이면 검색 대비 글이 부족한 '블루오션') · "
@@ -1316,11 +1454,15 @@ def show_polish_button(state_key: str, evidence: str, kw: str, images=None):
 def show_post(post: dict, kw: str, key: str, photos_target: int = 0):
     q = quality_check(post["본문"], kw, photos_target)
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("글자수(공백제외)", f"{q['글자수(공백제외)']:,}")
-    m2.metric("키워드 반복", f"{q['키워드 반복']}회")
-    m3.metric("AI 말투", f"{len(q['AI 말투'])}건", "깔끔" if not q["AI 말투"] else "수정 필요",
-              delta_color="normal" if not q["AI 말투"] else "inverse")
-    m4.metric("확인 필요 빈칸", f"{len(q['직접 채울 빈칸'])}곳")
+    with m1:
+        kpi_card("글자수 (공백 제외)", f"{q['글자수(공백제외)']:,}자", key=f"{key}_k1")
+    with m2:
+        kpi_card("키워드 반복", f"{q['키워드 반복']}회", "3~5회가 자연스러워요", key=f"{key}_k2")
+    with m3:
+        kpi_card("AI 말투", f"{len(q['AI 말투'])}건", "깔끔해요" if not q["AI 말투"] else "고칠 곳이 있어요",
+                 key=f"{key}_k3")
+    with m4:
+        kpi_card("확인 필요 빈칸", f"{len(q['직접 채울 빈칸'])}곳", key=f"{key}_k4")
     if q["예전 글과 겹침"]:
         st.error(f"⚠️ 예전 블로그 글과 똑같은 문장 {len(q['예전 글과 겹침'])}개 — 그대로 올리면 네이버가 유사 문서로 볼 수 있어요. "
                  "'검수 및 다듬기'를 누르거나 직접 바꿔주세요:\n\n" + "\n".join(f"- {h}" for h in q["예전 글과 겹침"][:8]))
