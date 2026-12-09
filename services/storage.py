@@ -8,6 +8,7 @@ services/storage.py — 보관함 저장소 (GitHub 비공개 저장소 / 이 �
   3) session : 그 외 → 이번 접속 동안만
 """
 import base64
+import copy
 import json
 import os
 from datetime import date, datetime
@@ -19,7 +20,7 @@ import streamlit as st
 from config import secret
 
 DATA_PATH = "blog_autopilot_data.json"
-EMPTY_DATA = {"posts": [], "plans": [], "drafts": []}
+EMPTY_DATA = {"posts": [], "plans": [], "drafts": [], "profile": {}}
 MAX_DRAFTS = 15
 LOCAL_FILE = Path(__file__).resolve().parent.parent / ".blog_autopilot" / DATA_PATH
 
@@ -67,8 +68,11 @@ def store_label() -> tuple:
 
 def _normalize(data: dict) -> dict:
     for k, v in EMPTY_DATA.items():
-        data.setdefault(k, list(v))
+        data.setdefault(k, copy.deepcopy(v))
     return data
+
+
+normalize_data = _normalize
 
 
 def _read_github() -> dict:
@@ -160,6 +164,29 @@ def new_post_record(post: dict, kw: str, kind: str, extra: dict = None) -> dict:
         "body": post.get("본문", ""), "tags": post.get("해시태그", ""),
         "status": "초안", "url": "", "planned": "", "ranks": [], **(extra or {}),
     }
+
+
+def new_sponsor_record(shop: str, kw: str, agency: str = "", visit_due: str = "", post_due: str = "",
+                       benefit_value: int = 0, memo: str = "") -> dict:
+    """원고 없이 먼저 등록하는 체험단 일정 (상태: 방문 예정)"""
+    rec = new_post_record({"제목목록": [shop or kw]}, kw, "방문 후기",
+                          {"sponsor": True, "agency": agency, "visit_due": visit_due, "post_due": post_due,
+                           "benefit_value": int(benefit_value or 0), "memo": memo})
+    rec["status"] = "방문 예정"
+    return rec
+
+
+# ════════════════════════════════════════════════════════════════
+# 말투 프로필
+# ════════════════════════════════════════════════════════════════
+def load_profile() -> dict:
+    return load_data().get("profile") or {}
+
+
+def save_profile(profile: dict) -> bool:
+    data = load_data()
+    data["profile"] = profile
+    return save_data(data)
 
 
 # ════════════════════════════════════════════════════════════════

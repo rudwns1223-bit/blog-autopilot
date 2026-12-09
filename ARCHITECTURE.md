@@ -1,4 +1,4 @@
-# 블로그 오토파일럿 2.0 — 설계안
+# 블로그 오토파일럿 2.0 — 설계안 (Phase 2까지 반영)
 
 ## 1. 폴더 구조
 
@@ -28,7 +28,7 @@ blog-autopilot/
 │  └─ tab_guide.py         📌 운영 가이드
 ├─ assets/fonts/           나눔고딕 Bold·ExtraBold (OFL) — 카드 한글 폰트 1순위
 ├─ .streamlit/config.toml  테마
-├─ requirements.txt / packages.txt / secrets.toml.example
+├─ requirements.txt (pillow-heif 추가) / packages.txt / secrets.toml.example
 ```
 
 **의존 방향**: `ui → domain → services → config` 한 방향만. 서비스 함수는 `cfg`(Settings)나 키를 인자로 받고 전역 변수를 읽지 않아요.
@@ -47,7 +47,7 @@ blog-autopilot/
 
 ## 3. Phase별 변경 명세
 
-### Phase 1 — 아키텍처 리팩토링 & 병목·버그 (이번)
+### Phase 1 — 아키텍처 리팩토링 & 병목·버그 (완료)
 | 항목 | 변경 내용 | 파일 |
 |---|---|---|
 | 모듈 분리 | 3,288줄 단일 파일 → 22개 모듈. 탭은 `render(cfg)` 함수 | 전체 |
@@ -62,15 +62,15 @@ blog-autopilot/
 | 복사 버튼 보안 | 원고 HTML을 스크립트에 넣을 때 `< > &` 이스케이프, `st.iframe` 우선 사용 | ui/components.py |
 | 디자인 정돈 | 제목 위계(h3/h4), 라벨 굵기, 비활성 버튼, 구역 제목 컴포넌트 `section_title` | config.py |
 
-### Phase 2 — 맛집 파워블로거 킬러 기능 6종 (예정)
-| 기능 | 주요 변경 |
-|---|---|
-| 빈집 분석 | `naver_api.blog_top_dates()` 상위 10개 postdate → `analyzer.vacancy_score()` 평균 경과일·6개월+ 노후 비율·빈집 점수 → 표·TOP5 |
-| 사진 프로 파이프라인 | `media`: HEIC(pillow-heif 선택 설치), EXIF 촬영시각 정렬, ZIP 옵션(GPS 삭제·966px·워터마크) |
-| 영수증·메뉴판 추출 | `writer.extract_receipt()` 비전 JSON → 가게 이름·메뉴+가격·총액 자동 채우기 |
-| 동적 말투 프로필 | 설정의 블로그 ID → RSS 10~20편 → `writer.build_style_profile()` 저장. `copied_from_sample`이 보관함 전체 + RSS 요약까지 교차 검사 |
-| 내부 링크 추천 | `analyzer.related_posts()` 지역·메뉴 토큰 매칭 → "함께 보면 좋은 글" 블록 삽입 |
-| 체험단 CRM | 레코드에 `visit_due/post_due/benefit_value/agency`, 보관함 D-Day 배너·월별 제공 가치 KPI |
+### Phase 2 — 맛집 파워블로거 킬러 기능 6종 (완료)
+| 기능 | 변경 내용 | 파일 |
+|---|---|---|
+| 빈집 분석 | 문서수 조회를 `display=10`으로 바꿔 **같은 호출 수로** 상위 10개 `postdate`까지 받음 → `vacancy_stats()` 평균 경과일·6개월+ 노후 비율·빈집 점수(60×노후비율 + 40×min(평균/365,1)) → 표 4열·TOP5 카드·배지·'빈집 점수' 정렬 | services/naver_api.py `blog_stats_parallel`, domain/analyzer.py, ui/tab_discover.py |
+| 사진 파이프라인 | HEIC/HEIF 업로드(pillow-heif 있으면 자동 등록, 없으면 안내), EXIF 촬영 시각순 정렬 토글, ZIP 옵션: GPS 삭제(기본 켬)·966px(기본 켬)·워터마크. HEIC는 ZIP에서 JPG로 변환 | services/media.py `process_photo` `sort_by_shot_time`, ui/tab_review.py, ui/components.py |
+| 영수증·메뉴판 추출 | 비전 AI가 영수증·메뉴판·간판만 읽어 JSON → 가게 이름·먹은 메뉴(수량·가격)·총액·주소·전화·영업시간. 이미 적은 칸은 덮어쓰지 않음 | domain/prompts.py `RECEIPT_PROMPT`, domain/writer.py `extract_receipt` `receipt_to_fields` |
+| 동적 말투 프로필 | 사이드바에서 블로그 ID 입력 → RSS 최근 10~20편 → 예문 없는 추상 규칙 저장(`data.profile`), 두 글쓰기 탭이 자동 사용. 유사 문장 검사는 보관함 발행 글 + 내 RSS 최근 글 + (누리 블로그일 때만) 예전 원문, 겹친 글 제목까지 표시 | ui/sidebar.py, domain/analyzer.py `reference_docs` `copy_matches`, services/storage.py `load_profile` |
+| 내부 링크 추천 | 지역·메뉴 토큰(공릉역→공릉 포함) 매칭으로 내 과거 글 2~3개 추천(같은 키워드 글은 제외) → 본문 하단 `▶ 함께 보면 좋은 글` 삽입/교체, 복사 HTML에서 링크 클릭 가능 | domain/analyzer.py `related_posts` `insert_related_block`, ui/components.py `related_links_box`, domain/parser.py |
+| 체험단 CRM | 레코드 필드 `agency·visit_due·post_due·benefit_value`, 상태 '방문 예정' 추가, 보관함 '체험단 일정 등록' 폼·D-Day 배너(7일 이내·지난 것)·월별 제공 가치 KPI·막대그래프, 방문 후기 탭에서 일정과 연결해 저장하면 그 레코드에 원고가 채워짐, 가이드 분석이 일정·제공가치까지 추출, 캘린더에 🎁 마감 표시 | services/storage.py `new_sponsor_record`, domain/analyzer.py `sponsor_deadlines` `sponsor_value_by_month`, ui/tab_archive.py, ui/tab_review.py |
 
 ### Phase 3 — 상용급 UX·에디터 (예정)
 | 기능 | 주요 변경 |

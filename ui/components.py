@@ -10,14 +10,15 @@ import json
 
 import streamlit as st
 
-from config import C, get_cfg
-from domain.analyzer import (group_fact_blocks, quality_check, readiness, unverified_number_lines)
+from config import C, Settings, get_cfg
+from domain.analyzer import (group_fact_blocks, insert_related_block, quality_check, readiness, related_posts,
+                             unverified_number_lines)
 from domain.parser import body_to_html, photo_order, strip_cites
-from domain.prompts import fix_instructions
+from domain.prompts import DEFAULT_STYLE_GUIDE, fix_instructions
 from domain.writer import auto_verify, polish_post, write_post
-from services.media import font_status, photos_zip, safe_name
+from services.media import HEIF_OK, NAVER_WIDTH, font_status, is_heic, photos_zip, safe_name
 from services.naver_api import my_recent_posts
-from services.storage import autosave_draft, load_data, new_post_record, save_data
+from services.storage import autosave_draft, load_data, load_profile, new_post_record, save_data
 
 try:
     import streamlit_shadcn_ui as sui   # shadcn/ui 컴포넌트 (없으면 같은 모양의 HTML 카드로 대신)
@@ -34,6 +35,14 @@ def section_title(num: str, title: str, sub: str = ""):
     """구역 제목: [번호] 제목 · 설명"""
     st.markdown(f'<div class="np-sec"><span class="n">{html.escape(num)}</span><span class="t">{html.escape(title)}</span>'
                 f'<span class="s">{html.escape(sub)}</span></div>', unsafe_allow_html=True)
+
+
+def current_style(cfg: Settings) -> tuple:
+    """(말투 규칙, 출처 설명) — 지금 블로그 ID로 만든 프로필이 있으면 그것, 없으면 기본 규칙"""
+    prof = load_profile()
+    if prof.get("style_guide") and prof.get("blog_id") == cfg.blog_id:
+        return prof["style_guide"], f"{cfg.blog_id} 최근 글 {prof.get('n_posts', '?')}편에서 뽑은 말투"
+    return DEFAULT_STYLE_GUIDE, "기본 말투 규칙 (사이드바 '📝 내 블로그 · 말투 프로필'에서 내 말투로 바꿀 수 있어요)"
 
 
 def commit_post(slot: str, post: dict, kw: str, reason: str = "생성"):
@@ -232,8 +241,10 @@ def show_post(post: dict, kw: str, key: str, photos_target: int = 0, target_lo: 
                         if v.get("link"):
                             st.link_button("출처", v["link"], width="stretch")
     if q["예전 글과 겹침"]:
-        st.error(f"⚠️ 예전 블로그 글과 똑같은 문장 {len(q['예전 글과 겹침'])}개 — 그대로 올리면 네이버가 유사 문서로 볼 수 있어요. "
-                 "'검수 및 다듬기'를 누르거나 직접 바꿔주세요:\n\n" + "\n".join(f"- {h}" for h in q["예전 글과 겹침"][:8]))
+        src = q.get("겹친 글") or []
+        st.error(f"⚠️ 내 예전 글과 똑같은 문장 {len(q['예전 글과 겹침'])}개 — 그대로 올리면 네이버가 유사 문서로 볼 수 있어요. "
+                 "'검수 및 다듬기'를 누르거나 직접 바꿔주세요:\n\n" + "\n".join(f"- {h}" for h in q["예전 글과 겹침"][:8])
+                 + (f"\n\n겹친 글: {', '.join(src[:4])}" if src else ""))
     if q["사진 최대 연속"] >= 3:
         st.warning(f"📷 사진이 {q['사진 최대 연속']}장 연달아 붙어 있어요. '검수 및 다듬기'를 누르면 1~2장씩 나누고 설명을 붙여요.")
     if q["반말 문장"]:
@@ -248,7 +259,28 @@ def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra:
     st.markdown("#### 🧰 발행 도구")
     mapping, zip_bytes = {}, None
     if files:
-        zip_bytes, mapping = photos_zip(files, photo_order(post["본문"], [f.name for f in files]))
+        with st.container(border=True):
+            st.markdown("**📦 사진 ZIP 옵션** — 원고 순서대로 01_, 02_… 이름을 붙여 한 번에 받아요.")
+            o1, o2, o3 = st.columns(3)
+            with o1:
+                strip_gps = st.checkbox("📍 GPS 삭제", value=True, key=f"zip_gps_{key}",
+                                        help="사진 속 촬영 위치를 지워요. 집 근처 사진이 있다면 꼭 켜두세요.")
+            with o2:
+                resize = st.checkbox(f"📐 {NAVER_WIDTH}px", value=True, key=f"zip_w_{key}",
+                                     help="네이버 블로그 본문 폭에 맞춰 용량을 줄여요. 더 작은 사진은 그대로 둬요.")
+            with o3:
+                wm_on = st.checkbox("💧 워터마크", value=False, key=f"zip_wm_{key}",
+                                    help="사진 오른쪽 아래에 반투명 블로그 ID를 넣어요.")
+            wm = get_cfg().blog_id
+            if wm_on:
+                wm = st.text_input("워터마크 글자", wm, key=f"zip_wm_t_{key}")
+            heic_n = sum(1 for f in files if is_heic(f.name))
+            if heic_n:
+                st.caption(f"아이폰 HEIC 사진 {heic_n}장은 JPG로 바꿔서 넣어요." if HEIF_OK else
+                           f"⚠️ HEIC 사진 {heic_n}장은 변환 도구(pillow-heif)가 없어 원본 그대로 들어가요.")
+        zip_bytes, mapping = photos_zip(files, photo_order(post["본문"], [f.name for f in files]),
+                                        strip_gps=strip_gps, width=NAVER_WIDTH if resize else 0,
+                                        watermark=(wm.strip() if wm_on else ""))
     pub_body = strip_cites(post["본문"])          # 발행용: 출처 번호 제거
     html_body = body_to_html(pub_body, mapping)
     rich_copy_button(html_body, pub_body, key=f"copy_{key}")
@@ -261,9 +293,21 @@ def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra:
                                width="stretch", key=f"zip_{key}",
                                help="원고에 나오는 순서대로 01_, 02_… 이름을 붙였어요. 에디터에 한꺼번에 끌어 넣으면 순서대로 들어가요.")
     with t3:
-        if st.button("💾 보관함에 저장", width="stretch", key=f"save_{key}"):
+        crm_id = (extra or {}).get("crm_id")
+        if st.button("💾 보관함에 저장" + (" (체험단 일정에 연결)" if crm_id else ""), width="stretch", key=f"save_{key}"):
             data = load_data()
-            data["posts"].insert(0, new_post_record(post, kw, kind, extra))
+            rec = new_post_record(post, kw, kind, {k: v for k, v in (extra or {}).items() if k != "crm_id"})
+            target = next((p for p in data["posts"] if crm_id and p.get("id") == crm_id), None)
+            if target:                                    # 미리 등록한 체험단 일정에 원고를 채워 넣어요
+                for k in ("title", "titles", "body", "tags", "keyword"):
+                    target[k] = rec[k]
+                for k, v in rec.items():
+                    if k in ("sponsor", "agency", "visit_due", "post_due", "benefit_value") and v not in ("", None, 0):
+                        target[k] = v
+                if target.get("status") == "방문 예정":
+                    target["status"] = "초안"
+            else:
+                data["posts"].insert(0, rec)
             ok = save_data(data)
             st.toast("보관함에 저장했어요 🗂" if ok else "저장에 실패했어요. 위쪽 안내를 확인하세요.")
     with st.expander("👀 서식 미리보기 (복사 버튼이 안 되면 여기를 드래그해서 복사)"):
@@ -310,4 +354,27 @@ def score_up_tools(state_key: str, prompt_key: str, system_key: str, kw: str, q:
         if st.button("적용", key=f"apply_{state_key}"):
             post["본문"] = edited
             commit_post(state_key, post, kw, "직접 수정")
+            st.rerun()
+
+
+def related_links_box(slot: str, kw: str):
+    """🔗 내 블로그 과거 글 중 지역·메뉴가 겹치는 글 2~3개 → 본문 하단 '함께 보면 좋은 글'에 넣기"""
+    post = st.session_state.get(slot)
+    if not post:
+        return
+    cfg = get_cfg()
+    recs = related_posts(kw, post.get("본문", ""), cfg.blog_id)
+    with st.expander(f"🔗 함께 보면 좋은 글 추천 {len(recs)}개 (체류시간 ↑)", expanded=False):
+        if not recs:
+            st.caption("내 블로그 최근 글·보관함 발행 글 중 이 키워드와 지역·메뉴가 겹치는 글이 아직 없어요. "
+                       "같은 지역 글을 쌓을수록 서로 이어서 체류시간을 늘릴 수 있어요.")
+            return
+        picks = []
+        for i, r in enumerate(recs):
+            if st.checkbox(f"{r['title']}", value=True, key=f"rel_{slot}_{i}", help=f"겹치는 단어: {r['why']}"):
+                picks.append(r)
+            st.caption(f"겹치는 단어: {r['why']} · {r['link']}")
+        if st.button("⬇️ 본문 맨 아래에 넣기", key=f"rel_ins_{slot}", disabled=not picks, type="primary"):
+            post["본문"] = insert_related_block(post["본문"], picks)
+            commit_post(slot, post, kw, "함께 보면 좋은 글 추가")
             st.rerun()

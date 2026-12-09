@@ -1,6 +1,8 @@
 """
 domain/demo.py — API 키 없이 화면 흐름을 확인하는 데모 데이터 (숫자는 실제 값이 아니에요)
 """
+from datetime import date, timedelta
+
 
 
 def demo_keywords(seeds: list) -> list:
@@ -16,7 +18,9 @@ def demo_keywords(seeds: list) -> list:
             rows.append({"키워드": kw, "PC": pc, "모바일": vol - pc, "월간검색량": vol,
                          "광고경쟁도": rnd.choice(["낮음", "중간", "높음"]),
                          "_docs": int(vol * rnd.uniform(0.2, 12)),
-                         "_growth": round(rnd.uniform(0.7, 1.9), 2)})
+                         "_growth": round(rnd.uniform(0.7, 1.9), 2),
+                         "_dates": [(date.today() - timedelta(days=int(rnd.expovariate(1 / rnd.choice([40, 120, 400])))))
+                                    .strftime("%Y%m%d") for _ in range(10)]})
     return rows
 
 

@@ -139,6 +139,7 @@ def body_to_html(body: str, mapping: dict = None) -> str:
         t = html.escape(t)
         t = re.sub(r"\[✍️([^\]]*)\]", r'<span style="background:#FFF1B8;padding:1px 4px;border-radius:4px;">✍️\1</span>', t)
         t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+        t = re.sub(r"(https?://[^\s<\"']+)", rf'<a href="\1" style="color:{accent};">\1</a>', t)   # 링크는 눌리게
         return t
 
     def close_list():

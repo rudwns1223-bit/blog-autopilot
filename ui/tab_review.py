@@ -2,7 +2,8 @@
 ui/tab_review.py — ✍️ 2. 방문 후기
 사진(Gemini·Claude는 직접 봄) + 가게 정보(지역 검색 자동 채우기) + 메모·인터뷰 → 원고 → 점수·검수·발행 도구
 """
-from datetime import datetime
+import hashlib
+from datetime import date, datetime, timedelta
 
 import requests
 import streamlit as st
@@ -11,12 +12,13 @@ from config import DISCLOSURE, POST_TYPES, REVIEW_TARGETS
 from domain.analyzer import body_len, quality_check, sponsor_checks
 from domain.demo import DEMO_QUESTIONS, demo_post
 from domain.parser import parse_post
-from domain.prompts import NOORI_STYLE_GUIDE, REVIEW_PROMPT, build_user_prompt
-from domain.writer import extract_sponsor_rules, interview_questions, write_post
-from services.media import prepare_images
+from domain.prompts import REVIEW_PROMPT, build_user_prompt
+from domain.writer import extract_receipt, extract_sponsor_rules, interview_questions, receipt_to_fields, write_post
+from services.media import HEIF_OK, PHOTO_TYPES, is_heic, prepare_images, sort_by_shot_time
 from services.naver_api import blog_search, naver_local
-from ui.components import (autosave_note, commit_post, finishing_tools, score_up_tools, show_meta,
-                           show_polish_button, show_post)
+from services.storage import load_data
+from ui.components import (autosave_note, commit_post, current_style, finishing_tools, related_links_box,
+                           score_up_tools, show_meta, show_polish_button, show_post)
 
 
 def _competitors(kw: str, cfg, fetch: bool = False) -> list:
@@ -34,6 +36,69 @@ def _competitors(kw: str, cfg, fetch: bool = False) -> list:
     st.session_state["_competitors"] = {"kw": kw, "items": items}
     return items
 
+
+SP_KEYS = {"필수키워드": "sp_kw", "필수링크": "sp_link", "필수문구": "sp_phrase", "금지표현": "sp_ban"}
+
+
+def _as_date(v):
+    try:
+        return date.fromisoformat(str(v)[:10]) if v else None
+    except ValueError:
+        return None
+
+
+def _apply_rules_to_widgets(r: dict):
+    """가이드에서 뽑은 조건을 입력칸에 바로 반영 (위젯을 그리기 전에 불러야 해요)"""
+    for k, wk in SP_KEYS.items():
+        st.session_state[wk] = ", ".join(r.get(k) or [])
+    st.session_state["sp_photo"] = int(r.get("최소사진") or 0)
+    st.session_state["sp_chars"] = int(r.get("최소글자") or 0)
+    if r.get("플랫폼"):
+        st.session_state["sp_agency"] = r["플랫폼"]
+    if _as_date(r.get("방문기한")):
+        st.session_state["sp_visit"] = _as_date(r["방문기한"])
+    if _as_date(r.get("포스팅마감")):
+        st.session_state["sp_post"] = _as_date(r["포스팅마감"])
+    if r.get("제공가치"):
+        try:
+            st.session_state["sp_value"] = int(str(r["제공가치"]).replace(",", "").replace("원", ""))
+        except ValueError:
+            pass
+
+
+def _prefill_from_crm():
+    """보관함 체험단 일정을 고르면 업체·날짜·제공 가치·가게 이름을 채워요 (선택 바뀔 때 콜백)"""
+    rid = st.session_state.get("sp_crm")
+    rec = next((p for p in load_data().get("posts", []) if p.get("id") == rid), None)
+    if not rec:
+        return
+    st.session_state["sp_agency"] = rec.get("agency", "")
+    st.session_state["sp_visit"] = _as_date(rec.get("visit_due"))
+    st.session_state["sp_post"] = _as_date(rec.get("post_due"))
+    st.session_state["sp_value"] = int(rec.get("benefit_value") or 0)
+    if not st.session_state.get("f_shop"):
+        st.session_state["f_shop"] = rec.get("title", "")
+
+
+def _crm_fields() -> dict:
+    """체험단 일정 입력 (보관함 CRM에 같이 저장) → {agency, visit_due, post_due, benefit_value, crm_id}"""
+    st.markdown("**🗓 체험단 일정** — 보관함의 마감 D-Day·제공 가치 집계에 쓰여요.")
+    sched = [p for p in load_data().get("posts", []) if p.get("sponsor") and p.get("status") == "방문 예정"]
+    labels = {p["id"]: f"{p.get('title', '')} · 방문 {p.get('visit_due') or '-'} · {p.get('agency') or ''}" for p in sched}
+    crm_id = st.selectbox("보관함에 미리 등록한 체험단과 연결", [""] + list(labels), key="sp_crm",
+                          format_func=lambda i: "(연결 안 함 · 새로 저장)" if not i else labels.get(i, i),
+                          on_change=_prefill_from_crm,
+                          help="보관함에서 '➕ 체험단 일정 등록'으로 만든 일정에 이 원고를 채워 넣어요.")
+    c1, c2 = st.columns(2)
+    with c1:
+        agency = st.text_input("체험단 플랫폼·업체", key="sp_agency", placeholder="예: 레뷰, 강남맛집, 업체 직접")
+        visit = st.date_input("방문 기한", value=None, key="sp_visit")
+    with c2:
+        value = st.number_input("제공 가치 (원)", 0, 10_000_000, step=5000, key="sp_value")
+        post_due = st.date_input("포스팅 마감", value=None, key="sp_post")
+    return {"agency": agency.strip(), "visit_due": visit.isoformat() if visit else "",
+            "post_due": post_due.isoformat() if post_due else "", "benefit_value": int(value or 0),
+            "crm_id": crm_id or ""}
 
 def render(cfg):
     demo, has_ai, has_naver = cfg.demo, cfg.has_ai, cfg.has_naver
@@ -56,8 +121,18 @@ def render(cfg):
         lo, hi = REVIEW_TARGETS[target_label]
 
         # ── 사진 ──
-        files = st.file_uploader("📷 이번에 찍은 사진 (여러 장, 메뉴판 사진도 좋아요)",
-                                 type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True)
+        files = st.file_uploader("📷 이번에 찍은 사진 (여러 장, 메뉴판·영수증 사진도 좋아요 · 아이폰 HEIC 가능)",
+                                 type=PHOTO_TYPES, accept_multiple_files=True)
+        if files:
+            heic_n = sum(1 for f in files if is_heic(f.name))
+            if heic_n and not HEIF_OK:
+                st.warning(f"HEIC 사진 {heic_n}장을 열 수 있는 도구(pillow-heif)가 설치되지 않았어요. "
+                           "requirements.txt에 `pillow-heif`를 넣고 앱을 Reboot 하거나, 아이폰에서 JPG로 내보내 주세요.")
+            if st.toggle("📅 촬영 시각순으로 정렬", value=True, key="sort_shot",
+                         help="사진 속 촬영 시각(EXIF) 순서대로 원고 흐름을 잡아요. 시각이 없는 사진은 맨 뒤로 가요."):
+                files, no_time = sort_by_shot_time(files)
+                if no_time:
+                    st.caption(f"촬영 시각이 없는 사진 {no_time}장은 올린 순서대로 맨 뒤에 뒀어요 (캡처·편집본은 시각이 지워져 있어요).")
         photo_names = [f.name for f in files] if files else []
         if files:
             st.caption(f"{len(files)}장 · " + ("Gemini·Claude는 사진을 직접 보고 써요 (메뉴판 가격도 읽어요)."
@@ -66,6 +141,40 @@ def render(cfg):
             photos = len(files)
         else:
             photos = st.slider("사진 없이 쓸 때: 올릴 사진 장수", 5, 30, 12)
+
+        # ── 영수증·메뉴판에서 가게 정보 뽑기 ──
+        if files:
+            do_receipt = st.button("🧾 영수증·메뉴판에서 가게 정보 채우기", width="stretch", key="receipt_btn",
+                                   disabled=not (cfg.can_see_photos or demo),
+                                   help="사진 중 영수증·메뉴판·간판을 AI가 읽어 가게 이름, 먹은 메뉴와 가격, 총액을 채워요. "
+                                        "이미 적어 둔 칸은 덮어쓰지 않아요.")
+            if not cfg.can_see_photos:
+                st.caption("Groq는 사진을 못 읽어요. 영수증 읽기는 Gemini를 고르세요.")
+            if do_receipt:
+                try:
+                    if demo or not has_ai:
+                        info = {"가게이름": "데모돈까스 공릉점", "먹은메뉴": [{"이름": "등심돈까스", "가격": "12,000원", "수량": 2},
+                                                                    {"이름": "치즈돈까스", "가격": "13,500원", "수량": 1}],
+                                "총결제금액": "37,500원", "근거사진": [files[0].name]}
+                    else:
+                        with st.spinner("사진 속 영수증·메뉴판을 읽는 중..."):
+                            info = extract_receipt(cfg, prepare_images(files))
+                    cur = {k: st.session_state.get(k, "") for k in ("f_shop", "f_menu", "f_addr", "f_tel", "f_hours")}
+                    fields = receipt_to_fields(info, cur)
+                    st.session_state["_receipt_info"] = info
+                    if fields:
+                        st.session_state["_pending_shop"] = fields
+                        st.rerun()
+                    else:
+                        st.info("영수증·메뉴판 글자를 찾지 못했어요. 글자가 잘 보이게 찍은 사진을 함께 올려 주세요.")
+                except Exception as e:
+                    st.error(f"영수증 읽기 실패: {e}")
+            rinfo = st.session_state.get("_receipt_info")
+            if rinfo:
+                menu_n = len(rinfo.get("먹은메뉴") or [])
+                st.caption(f"🧾 읽은 내용: {rinfo.get('가게이름') or '가게 이름 없음'} · 메뉴 {menu_n}개 · "
+                           f"총 {rinfo.get('총결제금액') or '-'} · 근거 사진: {', '.join(rinfo.get('근거사진') or []) or '-'} "
+                           "— 잘못 읽은 곳은 아래 칸에서 고쳐 주세요.")
 
         # ── 가게 정보 + 지역 검색 자동 채우기 ──
         st.markdown("**가게 정보** — 아는 것만 적으세요.")
@@ -138,12 +247,15 @@ def render(cfg):
             if a.strip():
                 answers.append(f"Q. {q}\nA. {a.strip()}")
 
-        use_my_style = st.toggle("✍️ 누리 블로그 말투로 쓰기", value=True)
+        use_my_style = st.toggle("✍️ 내 블로그 말투로 쓰기", value=True, key="use_style")
         style, guide = "", ""
         if use_my_style:
-            guide = NOORI_STYLE_GUIDE
-            with st.expander("말투 규칙 보기 / 고치기"):
-                guide = st.text_area("말투 규칙 (추상적인 톤 규칙만 · 예시 문장은 넣지 마세요)", NOORI_STYLE_GUIDE, height=200)
+            base_guide, style_src = current_style(cfg)
+            guide = base_guide
+            with st.expander("말투 규칙 보기 / 이번 글만 고치기"):
+                st.caption(style_src)
+                guide = st.text_area("말투 규칙 (추상적인 톤 규칙만 · 예시 문장은 넣지 마세요)", base_guide, height=200,
+                                     key=f"guide_{hashlib.md5(base_guide.encode()).hexdigest()[:8]}")
                 st.caption("예전 글 원문은 AI에게 보내지 않아요. 원고가 예전 글과 겹치는지 검사하는 데만 써요.")
 
         if competitors:
@@ -158,28 +270,34 @@ def render(cfg):
                                   placeholder="예) 필수 키워드: 공릉역 돈까스, 공릉 맛집 / 지도 첨부 / 사진 15장 이상 / 링크: https://...")
             if st.button("📋 가이드에서 조건 뽑기", disabled=not sguide.strip()):
                 if demo or not has_ai:
-                    st.session_state["sponsor_rules"] = {"필수키워드": [kw] if kw else [], "최소사진": 15}
+                    st.session_state["sponsor_rules"] = {
+                        "필수키워드": [kw] if kw else [], "최소사진": 15, "플랫폼": "데모 체험단",
+                        "방문기한": (date.today() + timedelta(days=3)).isoformat(),
+                        "포스팅마감": (date.today() + timedelta(days=10)).isoformat(), "제공가치": 35000}
                 else:
                     with st.spinner("가이드를 읽는 중..."):
                         try:
                             st.session_state["sponsor_rules"] = extract_sponsor_rules(cfg, sguide)
                         except Exception as e:
                             st.error(f"조건 뽑기 실패: {e}")
+                _apply_rules_to_widgets(st.session_state.get("sponsor_rules") or {})
+                st.rerun()
             r0 = st.session_state.get("sponsor_rules", {})
             c1, c2 = st.columns(2)
             with c1:
-                sk = st.text_input("필수 키워드 (쉼표)", ", ".join(r0.get("필수키워드") or []), key="sp_kw")
-                sl = st.text_input("필수 링크 (쉼표)", ", ".join(r0.get("필수링크") or []), key="sp_link")
-                sph = st.text_input("필수 문구 (쉼표)", ", ".join(r0.get("필수문구") or []), key="sp_phrase")
+                sk = st.text_input("필수 키워드 (쉼표)", key="sp_kw")
+                sl = st.text_input("필수 링크 (쉼표)", key="sp_link")
+                sph = st.text_input("필수 문구 (쉼표)", key="sp_phrase")
             with c2:
-                sb = st.text_input("금지 표현 (쉼표)", ", ".join(r0.get("금지표현") or []), key="sp_ban")
-                smp = st.number_input("최소 사진 수", 0, 50, int(r0.get("최소사진") or 0), key="sp_photo")
-                smc = st.number_input("최소 글자수", 0, 5000, int(r0.get("최소글자") or 0), step=100, key="sp_chars")
+                sb = st.text_input("금지 표현 (쉼표)", key="sp_ban")
+                smp = st.number_input("최소 사진 수", 0, 50, key="sp_photo")
+                smc = st.number_input("최소 글자수", 0, 5000, step=100, key="sp_chars")
             disclosure = st.text_input("대가 표시 문구 (글 첫 부분에 넣어요)", DISCLOSURE, key="sp_disc")
+            crm = _crm_fields()
             split = lambda t: [x.strip() for x in t.split(",") if x.strip()]
             sponsor_rules = {"필수키워드": split(sk), "필수링크": split(sl), "필수문구": split(sph),
                              "금지표현": split(sb), "최소사진": smp or None, "최소글자": smc or None,
-                             "기타": r0.get("기타") or [], "대가표시": disclosure}
+                             "기타": r0.get("기타") or [], "대가표시": disclosure, "crm": crm}
             st.caption("공정위 추천·보증 심사지침에 따라 대가를 받은 글은 그 사실을 눈에 잘 띄게 밝혀야 해요.")
         st.session_state["_sponsor_active"] = sponsor_rules if sponsor_on else None
 
@@ -240,6 +358,7 @@ def render(cfg):
             score_up_tools("post", "last_prompt", "last_system", pkw, q,
                            max(8, min(st.session_state.get("post_photos", photos) or 8, 15)), False, images=images)
             show_polish_button("post", evidence + st.session_state.get("review_evidence_sp", ""), pkw, images)
+            related_links_box("post", pkw)
 
             with st.form("rewrite"):
                 fb = st.text_input("🔁 이렇게 고쳐줘", placeholder="예: 도입부를 퇴근길 이야기로, 메뉴 설명 순서를 사진 순서대로")
@@ -269,8 +388,9 @@ def render(cfg):
             if post.get("차별화포인트"):
                 with st.expander("💡 상위 글과 다른 점"):
                     st.markdown(post["차별화포인트"])
+            sp_now = st.session_state.get("_sponsor_active")
             finishing_tools(post, pkw, "review", "방문 후기", files,
-                            {"sponsor": bool(st.session_state.get("_sponsor_active"))})
+                            {"sponsor": bool(sp_now), **((sp_now or {}).get("crm") or {})})
             if q["직접 채울 빈칸"]:
                 with st.expander(f"✍️ 발행 전 채울 빈칸 {len(q['직접 채울 빈칸'])}곳"):
                     for i, b in enumerate(q["직접 채울 빈칸"]):

@@ -11,10 +11,10 @@ import requests
 import streamlit as st
 
 from config import CATEGORY_SEEDS, FOOD_SEASON_SEEDS
-from domain.analyzer import already_written, score_row, used_keywords
+from domain.analyzer import already_written, score_row, used_keywords, vacancy_label, vacancy_stats
 from domain.demo import DEMO_TRENDS, demo_keywords
 from domain.writer import suggest_seeds
-from services.naver_api import blog_totals_parallel, datalab_growth, google_trends_kr, searchad_related
+from services.naver_api import blog_stats_parallel, datalab_growth, google_trends_kr, searchad_related
 from ui.components import badge_row, kpi_card
 
 
@@ -111,17 +111,19 @@ def render(cfg):
                                   "(예: 공릉역 돈까스 → 공릉역 맛집, 공릉동 맛집, 노원 돈까스).")
 
             prog.progress(35, "블로그 문서수 확인 중...")
-            docs, growth = [], {}
+            docs, growth, dates = [], {}, [[] for _ in range(len(df))]
             if demo:
                 docs = df.get("_docs", pd.Series([None] * len(df))).tolist()
                 growth = dict(zip(df["키워드"], df.get("_growth", [None] * len(df))))
+                dates = df.get("_dates", pd.Series([[]] * len(df))).tolist()
             elif has_naver:
                 # 최대 40개 키워드를 동시에 5개씩 조회 (예전보다 약 4~5배 빨라요)
                 def _tick(done_n, total_n, kw_):
-                    prog.progress(35 + int(40 * done_n / total_n), f"문서수 확인 중... {done_n}/{total_n} · {kw_}")
-                totals, doc_err = blog_totals_parallel(df["키워드"].tolist(), nv_id, nv_sec, nv_kind,
-                                                       on_progress=_tick)
-                docs = [totals.get(k) for k in df["키워드"]]
+                    prog.progress(35 + int(40 * done_n / total_n), f"문서수·상위글 날짜 확인 중... {done_n}/{total_n} · {kw_}")
+                stats, doc_err = blog_stats_parallel(df["키워드"].tolist(), nv_id, nv_sec, nv_kind,
+                                                     on_progress=_tick)
+                docs = [(stats.get(k) or {}).get("total") if stats.get(k) else None for k in df["키워드"]]
+                dates = [(stats.get(k) or {}).get("dates", []) for k in df["키워드"]]
                 if doc_err is not None:
                     code = getattr(getattr(doc_err, "response", None), "status_code", "")
                     st.error(f"블로그 문서수를 못 가져왔어요 ({code}). 사이드바 '🔑 네이버 검색·데이터랩'에서 "
@@ -142,6 +144,12 @@ def render(cfg):
             df["점수"] = [s[0] for s in scored]
             df["등급"] = [s[1] for s in scored]
             df["경쟁비율"] = [s[2] for s in scored]
+            # 빈집 분석: 상위 10개 글이 얼마나 오래됐는지 → 새 글이 치고 들어갈 자리
+            vac = [vacancy_stats(d_ if isinstance(d_, list) else []) for d_ in dates]
+            df["평균경과일"] = [v["평균경과일"] for v in vac]
+            df["노후비율"] = [v["노후비율"] for v in vac]
+            df["빈집점수"] = [v["빈집점수"] for v in vac]
+            df["빈집"] = [vacancy_label(v["빈집점수"]) for v in vac]
             df = df.drop(columns=[c for c in df.columns if c.startswith("_")])
             df = df.sort_values("점수", ascending=False).reset_index(drop=True)
             st.session_state["kw_df"] = df
@@ -161,26 +169,41 @@ def render(cfg):
 
     df = st.session_state.get("kw_df")
     if df is not None and not df.empty:
-        st.subheader("🏆 오늘의 추천 TOP 5")
+        has_vac = "빈집점수" in df.columns and df["빈집점수"].notna().any()
+        h1, h2 = st.columns([3, 1.3])
+        with h1:
+            st.subheader("🏆 오늘의 추천 TOP 5")
+        with h2:
+            sort_by = st.radio("정렬", ["종합 점수", "빈집 점수"], horizontal=True, key="kw_sort",
+                               disabled=not has_vac, help="빈집 점수 = 상위 10개 글이 오래돼 새 글이 치고 들어가기 쉬운 정도")
+        if sort_by == "빈집 점수" and has_vac:
+            df = df.sort_values(["빈집점수", "점수"], ascending=False, na_position="last").reset_index(drop=True)
         cols = st.columns(5)
         for i, (col, (_, r)) in enumerate(zip(cols, df.head(5).iterrows())):
             with col:
                 trend = f" · 상승 {r['상승률']}배" if pd.notna(r["상승률"]) else ""
+                vac_t = ""
+                if has_vac and pd.notna(r.get("빈집점수")):
+                    vac_t = f" · {r['빈집']} {int(r['빈집점수'])} · 평균 {int(r['평균경과일'])}일 · 노후 {int(r['노후비율'])}%"
                 kpi_card(f"{r['등급']}등급 · {r['점수']}점", r["키워드"],
-                         f"월 검색 {r['월간검색량']:,}{trend}", key=f"top5_{i}")
+                         f"월 검색 {r['월간검색량']:,}{trend}{vac_t}", key=f"top5_{i}")
         s_n = int((df["등급"] == "S").sum())
         blue = int((pd.to_numeric(df["경쟁비율"], errors="coerce") < 1).sum())
         rising = int((pd.to_numeric(df["상승률"], errors="coerce") >= 1.2).sum())
+        empty_n = int((pd.to_numeric(df.get("빈집점수", pd.Series(dtype=float)), errors="coerce") >= 60).sum())
         badge_row([(f"S등급 {s_n}개", "default"), (f"블루오션 {blue}개", "secondary"),
-                   (f"뜨는 중 {rising}개", "outline")], key="kw_badges")
+                   (f"뜨는 중 {rising}개", "outline"), (f"빈집 {empty_n}개", "outline")], key="kw_badges")
 
         st.subheader("📊 전체 키워드")
         st.caption("경쟁비율 = 블로그 문서수 ÷ 월간 검색량 (1 미만이면 검색 대비 글이 부족한 '블루오션') · "
-                   "상승률 = 최근 7일 ÷ 이전 4주 검색 추이 (1.2 이상이면 뜨는 중)")
+                   "상승률 = 최근 7일 ÷ 이전 4주 검색 추이 (1.2 이상이면 뜨는 중) · "
+                   "빈집 점수 = 상위 10개 글의 평균 경과일 + 6개월 넘은 글 비율 (60 이상이면 '빈집': 오래된 글만 있어 새 글이 들어가기 쉬워요)")
         used = used_keywords(cfg.blog_id)
         df = df.copy()
         df["이미 씀"] = df["키워드"].apply(lambda k: ("✔ " + already_written(k, used)[:24]) if already_written(k, used) else "")
-        show = ["등급", "점수", "키워드", "이미 씀", "월간검색량", "모바일", "블로그문서수", "경쟁비율", "상승률", "광고경쟁도"]
+        show = ["등급", "점수", "키워드", "이미 씀", "월간검색량", "모바일", "블로그문서수", "경쟁비율", "상승률",
+                "빈집", "빈집점수", "평균경과일", "노후비율", "광고경쟁도"]
+        show = [c for c in show if c in df.columns]
         if (df["이미 씀"] != "").any():
             st.caption("✔ 이미 씀 = 보관함이나 내 블로그 최근 글에 같은 키워드가 있어요. 같은 키워드로 또 쓰면 내 글끼리 순위를 나눠 가져요.")
         st.dataframe(
@@ -190,6 +213,9 @@ def render(cfg):
                 "월간검색량": st.column_config.NumberColumn(format="%d"),
                 "모바일": st.column_config.NumberColumn(format="%d"),
                 "블로그문서수": st.column_config.NumberColumn(format="%d"),
+                "빈집점수": st.column_config.ProgressColumn("빈집점수", min_value=0, max_value=100, format="%d"),
+                "평균경과일": st.column_config.NumberColumn("평균 경과일", format="%d일"),
+                "노후비율": st.column_config.NumberColumn("6개월+ 노후", format="%d%%"),
             },
         )
         st.download_button("⬇️ 키워드 표 CSV 저장", df[show].to_csv(index=False).encode("utf-8-sig"),

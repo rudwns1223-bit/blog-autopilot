@@ -11,13 +11,13 @@ import streamlit as st
 from config import IMAGE_NEG, INFO_TYPES
 from domain.demo import DEMO_SOURCES, demo_info_post
 from domain.parser import extract_tables, parse_image_plan, parse_post, section_cards, strip_cites
-from domain.prompts import INFO_PROMPT, NOORI_STYLE_GUIDE
+from domain.prompts import INFO_PROMPT
 from domain.writer import section_image_prompts, write_post
 from services.llm import generate_ai_image
 from services.media import cards_zip, make_card, make_magazine_thumbnail, safe_name
 from services.naver_api import naver_sources
-from ui.components import (autosave_note, commit_post, finishing_tools, font_notice, score_up_tools, show_meta,
-                           show_polish_button, show_post)
+from ui.components import (autosave_note, commit_post, current_style, finishing_tools, font_notice,
+                           related_links_box, score_up_tools, show_meta, show_polish_button, show_post)
 
 
 def render(cfg):
@@ -80,7 +80,8 @@ def render(cfg):
         inotes = st.text_area("📝 내가 직접 조사한 내용 (가장 정확해요)", height=110, key="info_notes",
                               placeholder="공식 사이트·매장에 확인한 가격, 예약 기간 등")
         iexp = st.text_input("내 경험 한 줄 (있으면)", key="info_exp", placeholder="예) 작년 12월에 노량진에서 대방어 2kg 사봤어요")
-        iuse_style = st.toggle("✍️ 누리 블로그 말투로 쓰기", value=True, key="info_style")
+        iuse_style = st.toggle("✍️ 내 블로그 말투로 쓰기", value=True, key="info_style",
+                               help=current_style(cfg)[1])
         igen = st.button("🪄 정보성 원고 만들기", type="primary", width="stretch", disabled=not ikw)
 
     with iright:
@@ -97,7 +98,7 @@ def render(cfg):
                             st.warning("AI 키가 없어서 예시 원고를 보여드려요.")
                         commit_post("info_post", parse_post(demo_info_post(ikw)), ikw)
                     else:
-                        guide_block = f"\n[말투 가이드]\n{NOORI_STYLE_GUIDE}\n" if iuse_style else ""
+                        guide_block = f"\n[말투 가이드]\n{current_style(cfg)[0]}\n" if iuse_style else ""
                         search_note = ("\n[Google 검색] 사용 가능 — 최신 가격·일정·주차 정보를 검색해서 확인하고 써.\n"
                                        if use_search else "")
                         up = (f"메인 키워드: {ikw}\n글 형식: {itype} — {INFO_TYPES[itype]}\n"
@@ -124,6 +125,7 @@ def render(cfg):
             show_polish_button("info_post", evidence_all + (
                 "\n\n[Google 검색 출처]\n" + "\n".join(f"- {g['title']} {g['uri']}" for g in grounding)
                 if grounding else ""), pkw)
+            related_links_box("info_post", pkw)
 
             with st.form("info_rewrite"):
                 ifb = st.text_input("🔁 이렇게 고쳐줘", placeholder="예: 비교 정리를 가격 낮은 순으로, Q&A에 주차 질문 추가")

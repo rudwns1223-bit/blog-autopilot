@@ -259,15 +259,16 @@ def verify_snippets(query: str, cid: str, csec: str, kind: str) -> list:
 
 
 # ════════════════════════════════════════════════════════════════
-# 블로그 문서수 병렬 조회 (주제 발굴 탭 최대 40개 키워드)
+# 블로그 문서수 + 상위 10개 글 날짜 병렬 조회 (주제 발굴 탭 최대 40개 키워드)
 # ════════════════════════════════════════════════════════════════
-_TOTAL_CACHE: dict = {}          # (kind, 키워드) → (저장 시각, 문서수)  · 서버 메모리에 1시간 보관
+_TOTAL_CACHE: dict = {}          # (kind, 키워드) → (저장 시각, {문서수, 상위글 날짜})  · 서버 메모리에 1시간 보관
 _TOTAL_LOCK = threading.Lock()
 _TOTAL_TTL = 3600
 
 
-def blog_total_raw(query: str, cid: str, csec: str, kind: str = "hub") -> int:
-    """블로그 전체 문서수만 (스레드 안에서 부르므로 Streamlit 기능은 쓰지 않아요)"""
+def blog_stats_raw(query: str, cid: str, csec: str, kind: str = "hub") -> dict:
+    """블로그 전체 문서수 + 상위 10개 글 작성일 (한 번 호출로 둘 다).
+    스레드 안에서 부르므로 Streamlit 기능은 쓰지 않아요."""
     key = (kind, query)
     with _TOTAL_LOCK:
         hit = _TOTAL_CACHE.get(key)
@@ -275,31 +276,33 @@ def blog_total_raw(query: str, cid: str, csec: str, kind: str = "hub") -> int:
         return hit[1]
     last = None
     for attempt in range(3):                      # 초당 호출 한도(429)면 잠깐 쉬고 다시
-        r = requests.get(NAVER_ENDPOINTS[kind]["blog"], params={"query": query, "display": 1, "sort": "sim"},
+        r = requests.get(NAVER_ENDPOINTS[kind]["blog"], params={"query": query, "display": 10, "sort": "sim"},
                          headers=naver_headers(kind, cid, csec), timeout=10)
         if r.status_code == 429 and attempt < 2:
             last = r
             time.sleep(0.6 * (attempt + 1))
             continue
         r.raise_for_status()
-        total = int(r.json().get("total", 0))
+        j = r.json()
+        stats = {"total": int(j.get("total", 0)),
+                 "dates": [it.get("postdate", "") for it in j.get("items", []) if it.get("postdate")]}
         with _TOTAL_LOCK:
-            _TOTAL_CACHE[key] = (time.time(), total)
-        return total
+            _TOTAL_CACHE[key] = (time.time(), stats)
+        return stats
     last.raise_for_status()
-    return 0
+    return {"total": 0, "dates": []}
 
 
-def blog_totals_parallel(keywords: list, cid: str, csec: str, kind: str = "hub",
-                         on_progress=None, max_workers: int = 5) -> tuple:
-    """키워드 여러 개의 문서수를 동시에 5개씩 조회 → ({키워드: 문서수|None}, 첫 오류|None)
+def blog_stats_parallel(keywords: list, cid: str, csec: str, kind: str = "hub",
+                        on_progress=None, max_workers: int = 5) -> tuple:
+    """키워드 여러 개의 문서수·상위글 날짜를 동시에 5개씩 조회 → ({키워드: stats|None}, 첫 오류|None)
     on_progress(끝난 개수, 전체 개수, 키워드)는 메인 스레드에서 불러요 (진행률 표시용)."""
     out, first_err = {}, None
     kws = list(dict.fromkeys(keywords))
     if not kws:
         return out, None
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futs = {ex.submit(blog_total_raw, k, cid, csec, kind): k for k in kws}
+        futs = {ex.submit(blog_stats_raw, k, cid, csec, kind): k for k in kws}
         for done_n, fut in enumerate(as_completed(futs), 1):
             k = futs[fut]
             try:

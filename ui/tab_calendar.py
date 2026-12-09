@@ -41,7 +41,9 @@ def render(cfg):
                     st.rerun()
 
     st.subheader("🗓 앞으로 10주 일정")
-    plans = [p_ for p_ in load_data()["posts"] if p_.get("planned")]
+    all_posts = load_data()["posts"]
+    plans = [p_ for p_ in all_posts if p_.get("planned")]
+    sp_dues = [p_ for p_ in all_posts if p_.get("sponsor") and p_.get("post_due") and p_.get("status") != "발행 완료"]
     week0 = today - timedelta(days=today.weekday())
     rows = []
     for w in range(10):
@@ -49,12 +51,13 @@ def render(cfg):
         write = [e["name"] for e in evs if e["start"] <= we and e["end"] >= ws]
         happen = [f"{e['name']} {e['date']:%m/%d}" for e in evs if ws <= e["date"] <= we]
         mine = [p_["title"][:20] for p_ in plans if ws.isoformat() <= p_["planned"] <= we.isoformat()]
+        mine += [f"🎁 {p_['title'][:16]} 마감" for p_ in sp_dues if ws.isoformat() <= p_["post_due"][:10] <= we.isoformat()]
         rows.append({"주": f"{ws:%m/%d} ~ {we:%m/%d}" + (" (이번 주)" if w == 0 else ""),
                      "✏️ 써두면 좋은 글": ", ".join(write), "🎉 시즌 당일": ", ".join(happen),
                      "📌 내 발행 예정": ", ".join(mine)})
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
     st.caption("시즌 글은 당일 2~3주 전에 올려야 검색이 몰릴 때 자리를 잡아요. "
-               "'📌 내 발행 예정'은 보관함에서 원고마다 발행 예정일을 정하면 나타나요. 키워드 버튼을 누른 뒤 "
+               "'📌 내 발행 예정'은 보관함에서 원고마다 발행 예정일을 정하면 나타나요 (🎁 = 체험단 포스팅 마감). 키워드 버튼을 누른 뒤 "
                "📚 3. 정보성 글(가격·예약 정리) 또는 ✍️ 2. 방문 후기 탭으로 이동하세요.")
 
     m_now, m_next = today.month, today.month % 12 + 1

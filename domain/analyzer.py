@@ -5,11 +5,12 @@ domain/analyzer.py — 점수·검사 로직 (AI 호출 없음)
 - 팩트체크 보조(출처 없는 숫자 줄 찾기, 매장별 묶기, 숫자 표기 정규화)
 - 보관함 순위 라벨, 시즌 캘린더 일정
 """
+import functools
 import math
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
-from config import AI_TONE_PATTERNS, SEASON_EVENTS, secret
+from config import AI_TONE_PATTERNS, DEFAULT_BLOG_ID, SEASON_EVENTS, get_cfg, secret
 from domain.parser import CITE_RE
 from domain.prompts import NOORI_PAST_TEXT, NOORI_STYLE_SAMPLE
 from services.naver_api import my_recent_posts
@@ -56,16 +57,57 @@ def body_len(text: str) -> int:
     return len(re.sub(r"\s", "", text))
 
 
-def copied_from_sample(body: str, n: int = 12) -> list:
-    """예전 글(말투 샘플)과 공백 빼고 12글자 이상 똑같이 겹치는 문장 찾기 → 유사문서 위험"""
-    ref = re.sub(r"\s", "", (secret("MY_STYLE_SAMPLE") or "") + NOORI_STYLE_SAMPLE + NOORI_PAST_TEXT)
-    grams = {ref[i:i + n] for i in range(max(len(ref) - n + 1, 0))}
+def reference_docs(blog_id: str = None) -> tuple:
+    """유사 문장 검사용 '내 예전 글' 모음 → ((제목, 본문), …)
+    보관함의 발행 완료 글 전체 + 내 블로그 RSS 최근 글(제목·요약) + Secrets의 MY_STYLE_SAMPLE"""
+    blog_id = get_cfg().blog_id if blog_id is None else blog_id
+    docs = []
+    if secret("MY_STYLE_SAMPLE"):
+        docs.append(("내 말투 샘플", secret("MY_STYLE_SAMPLE")))
+    if blog_id == DEFAULT_BLOG_ID:                      # 누리 블로그의 예전 글 원문 (AI에게는 보내지 않음)
+        docs += [("예전 글 · 유키가츠&텐동", NOORI_STYLE_SAMPLE), ("예전 글 · 가정식", NOORI_PAST_TEXT)]
+    try:
+        for p in load_data().get("posts", []):
+            if p.get("status") == "발행 완료" and p.get("body"):
+                docs.append((f"보관함 · {p.get('title', '')[:30]}", p["body"]))
+    except Exception:
+        pass
+    for r in my_recent_posts(blog_id):
+        docs.append((f"내 블로그 · {r['title'][:30]}", f"{r['title']} {r.get('desc', '')}"))
+    return tuple(docs)
+
+
+@functools.lru_cache(maxsize=8)
+def _ngram_index(docs: tuple, n: int) -> dict:
+    """12글자 조각 → 처음 나온 글 제목 (같은 글 모음이면 다시 만들지 않아요)"""
+    idx = {}
+    for title, text in docs:
+        ref = re.sub(r"\s", "", text or "")
+        for i in range(max(len(ref) - n + 1, 0)):
+            idx.setdefault(ref[i:i + n], title)
+    return idx
+
+
+def copy_matches(body: str, docs: tuple = None, n: int = 12) -> list:
+    """예전 글과 공백 빼고 12글자 이상 똑같이 겹치는 문장 → [(문장, 겹친 글 제목)]"""
+    docs = reference_docs() if docs is None else docs
+    idx = _ngram_index(docs, n)
+    if not idx:
+        return []
     hits = []
     for sent in re.split(r"(?<=[.!?~:)])\s+|\n+", body):
         t = re.sub(r"\s", "", sent)
-        if len(t) >= n and any(t[i:i + n] in grams for i in range(len(t) - n + 1)):
-            hits.append(sent.strip())
+        if len(t) < n:
+            continue
+        src = next((idx[t[i:i + n]] for i in range(len(t) - n + 1) if t[i:i + n] in idx), None)
+        if src:
+            hits.append((sent.strip(), src))
     return hits
+
+
+def copied_from_sample(body: str, docs: tuple = None, n: int = 12) -> list:
+    """겹치는 문장만 (예전 함수 이름 그대로 유지)"""
+    return [s_ for s_, _ in copy_matches(body, docs, n)]
 
 
 def keyword_count(body: str, kw: str) -> int:
@@ -91,7 +133,8 @@ def quality_check(body: str, kw: str, photos: int) -> dict:
         tone_hits.append(f"~답니다 {dap}회")
     blanks = re.findall(r"\[✍️[^\]]*\]", body)
     photo_marks = re.findall(r"\[📷[^\]]*\]", body)
-    copied = copied_from_sample(body)
+    matches = copy_matches(body)
+    copied = [s_ for s_, _ in matches]
     # 사진 표시 3개 이상 연속
     run, max_run = 0, 0
     for line in [l.strip() for l in body.splitlines() if l.strip()]:
@@ -102,6 +145,7 @@ def quality_check(body: str, kw: str, photos: int) -> dict:
               if re.search(r"(했음|였음|있음|없음|좋음|맛있었음|예뻤다|좋았다|맛있었다|했다|였다)[.!]?\s*$", l.strip())]
     return {
         "예전 글과 겹침": copied,
+        "겹친 글": sorted({src for _, src in matches}),
         "사진 최대 연속": max_run,
         "반말 문장": banmal,
         "글자수(공백제외)": len(no_space),
@@ -253,3 +297,134 @@ def upcoming_events(today: date, weeks: int = 10) -> list:
             if today - timedelta(days=7) <= ev <= today + timedelta(weeks=weeks):
                 out.append({"date": ev, "start": start, "end": end, "name": name, "kws": kws})
     return sorted(out, key=lambda e: e["date"])
+
+
+# ════════════════════════════════════════════════════════════════
+# Phase 2 — 빈집 분석 · 내부 링크 · 체험단 CRM
+# ════════════════════════════════════════════════════════════════
+def vacancy_stats(dates: list, today: date = None) -> dict:
+    """상위 10개 글 작성일 → 평균 경과일 / 6개월(180일) 이상 노후 글 비율 / 빈집 점수(0~100)
+    빈집 점수가 높을수록 상위 글이 오래돼서 새 글이 치고 들어갈 자리가 있어요."""
+    today = today or date.today()
+    ages = []
+    for d in dates or []:
+        try:
+            ages.append((today - datetime.strptime(str(d)[:8], "%Y%m%d").date()).days)
+        except ValueError:
+            continue
+    if not ages:
+        return {"평균경과일": None, "노후비율": None, "빈집점수": None}
+    avg = sum(ages) / len(ages)
+    old = sum(1 for a in ages if a >= 180) / len(ages)
+    score = round(60 * old + 40 * min(avg / 365, 1))
+    return {"평균경과일": round(avg), "노후비율": round(old * 100), "빈집점수": score}
+
+
+def vacancy_label(score) -> str:
+    if score is None:
+        return "-"
+    return "🏚 빈집" if score >= 60 else ("보통" if score >= 35 else "꽉 참")
+
+
+GENERIC_TOKENS = {"맛집", "카페", "추천", "후기", "가격", "메뉴", "예약", "주차", "웨이팅", "포장", "배달", "근처", "주변",
+                  "데이트", "모임", "디저트", "브런치", "정리", "총정리", "방문", "솔직", "내돈내산", "리뷰"}
+
+
+def _tokens(text: str) -> set:
+    out = set()
+    for t in re.split(r"[\s,·|/()\[\]!?.~#]+", text or ""):
+        t = t.strip()
+        if len(t) < 2 or t in GENERIC_TOKENS:
+            continue
+        out.add(t)
+        core = re.sub(r"(역|동|구|시|점)$", "", t)       # 공릉역 → 공릉, 성수동 → 성수
+        if len(core) >= 2:
+            out.add(core)
+    return out
+
+
+def related_posts(kw: str, body: str = "", blog_id: str = None, limit: int = 3) -> list:
+    """내 블로그 RSS + 보관함 발행 글 중 지역·메뉴가 겹치는 과거 글 → [{title, link, why, score}]"""
+    blog_id = get_cfg().blog_id if blog_id is None else blog_id
+    want = _tokens(kw)
+    if not want:
+        return []
+    cands = {}
+    for r in my_recent_posts(blog_id):
+        cands[r["link"]] = {"title": r["title"], "link": r["link"], "text": f"{r['title']} {r.get('tags', '')}"}
+    try:
+        for p in load_data().get("posts", []):
+            if p.get("status") == "발행 완료" and p.get("url"):
+                cands.setdefault(p["url"], {"title": p.get("title", ""), "link": p["url"],
+                                            "text": f"{p.get('title', '')} {p.get('keyword', '')} {p.get('tags', '')}"})
+    except Exception:
+        pass
+    kw_ns = kw.replace(" ", "")
+    out = []
+    for c in cands.values():
+        if c["link"] and c["link"] in (body or ""):
+            continue                                         # 이미 본문에 넣은 글
+        if kw_ns and kw_ns in c["title"].replace(" ", ""):
+            continue                                         # 같은 키워드 글은 경쟁 글이라 빼요
+        hit = want & _tokens(c["text"])
+        if not hit:
+            continue
+        out.append({"title": c["title"], "link": c["link"], "why": ", ".join(sorted(hit)[:3]), "score": len(hit)})
+    return sorted(out, key=lambda x: -x["score"])[:limit]
+
+
+RELATED_HEAD = "▶ 함께 보면 좋은 글"
+
+
+def insert_related_block(body: str, picks: list) -> str:
+    """본문 맨 아래 '함께 보면 좋은 글' 블록 넣기 (이미 있으면 바꿔 끼워요)"""
+    block = RELATED_HEAD + "\n" + "\n".join(f"- {p['title']} : {p['link']}" for p in picks)
+    if RELATED_HEAD in body:
+        head, _, rest = body.partition(RELATED_HEAD)
+        tail_lines = rest.split("\n")[1:]
+        keep = [l for l in tail_lines if not l.startswith("- ")]
+        # 블록 다음에 다른 내용이 있으면 그대로 이어 붙여요
+        after = "\n".join(keep).strip()
+        return head.rstrip() + "\n\n" + block + ("\n\n" + after if after else "")
+    return body.rstrip() + "\n\n" + block
+
+
+def _to_date(v):
+    try:
+        return date.fromisoformat(str(v)[:10]) if v else None
+    except ValueError:
+        return None
+
+
+def sponsor_deadlines(posts: list, today: date = None, days: int = 7) -> list:
+    """체험단 글 중 방문 기한·포스팅 마감이 7일 안이거나 지난 것 → [{post, what, due, dday}] (급한 순)"""
+    today = today or date.today()
+    out = []
+    for p in posts:
+        if not p.get("sponsor") or p.get("status") == "발행 완료":
+            continue
+        for field, what in (("visit_due", "방문"), ("post_due", "포스팅")):
+            if field == "visit_due" and p.get("status") not in ("방문 예정",):
+                continue                                     # 이미 다녀왔으면 방문 기한은 지나도 괜찮아요
+            d = _to_date(p.get(field))
+            if d and (d - today).days <= days:
+                out.append({"post": p, "what": what, "due": d, "dday": (d - today).days})
+    return sorted(out, key=lambda x: x["dday"])
+
+
+def sponsor_value_by_month(posts: list) -> dict:
+    """체험단 제공 가치(원)를 월별로 합산 → {"2026-12": 150000, …} (방문 기한 → 작성일 순으로 기준 날짜)"""
+    out = {}
+    for p in posts:
+        if not p.get("sponsor"):
+            continue
+        try:
+            v = int(p.get("benefit_value") or 0)
+        except (TypeError, ValueError):
+            v = 0
+        if not v:
+            continue
+        d = _to_date(p.get("visit_due")) or _to_date(p.get("created")) or date.today()
+        key = f"{d:%Y-%m}"
+        out[key] = out.get(key, 0) + v
+    return dict(sorted(out.items()))

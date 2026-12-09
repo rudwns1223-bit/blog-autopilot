@@ -10,10 +10,10 @@ import pandas as pd
 import streamlit as st
 
 from config import C, STATUSES
-from domain.analyzer import rank_label
+from domain.analyzer import rank_label, sponsor_deadlines, sponsor_value_by_month
 from services.naver_api import check_rank, my_recent_posts
-from services.storage import (EMPTY_DATA, delete_draft, load_data, new_post_record, save_data, store_label,
-                              store_mode)
+from services.storage import (delete_draft, load_data, new_post_record, new_sponsor_record, normalize_data,
+                              save_data, store_label, store_mode)
 from ui.components import SLOT_KW, badge_row, kpi_card
 
 
@@ -52,6 +52,86 @@ def _drafts_section(data: dict, cfg):
                     st.rerun()
 
 
+
+def _d(v):
+    try:
+        return date.fromisoformat(str(v)[:10]) if v else None
+    except ValueError:
+        return None
+
+
+def _sponsor_editor(p_: dict) -> dict:
+    """보관함 글마다 체험단 정보 고치기 → 바뀐 값 dict (저장 버튼에서 반영)"""
+    pid = p_["id"]
+    s1, s2, s3, s4 = st.columns([1.2, 1, 1, 1])
+    with s1:
+        agency = st.text_input("체험단 플랫폼·업체", p_.get("agency", ""), key=f"ag_{pid}")
+    with s2:
+        visit = st.date_input("방문 기한", value=_d(p_.get("visit_due")), key=f"vd_{pid}")
+    with s3:
+        post_due = st.date_input("포스팅 마감", value=_d(p_.get("post_due")), key=f"pd_{pid}")
+    with s4:
+        value = st.number_input("제공 가치(원)", 0, 10_000_000, int(p_.get("benefit_value") or 0), step=5000, key=f"bv_{pid}")
+    return {"agency": agency.strip(), "visit_due": visit.isoformat() if visit else "",
+            "post_due": post_due.isoformat() if post_due else "", "benefit_value": int(value or 0)}
+
+
+def _sponsor_dashboard(data: dict):
+    """🎁 체험단 CRM: 이번 주 마감 D-Day 배너 · 월별 제공 가치 · 일정 등록"""
+    posts = data["posts"]
+    sp_posts = [p for p in posts if p.get("sponsor")]
+    urgent = sponsor_deadlines(posts)
+    if urgent:
+        lines = []
+        for u in urgent[:6]:
+            dd = u["dday"]
+            tag = f"D+{-dd} 지남" if dd < 0 else ("D-DAY" if dd == 0 else f"D-{dd}")
+            lines.append(f"**{tag}** · {u['what']} 마감 {u['due']:%m/%d} · {u['post'].get('title', '')[:28]}"
+                         + (f" ({u['post']['agency']})" if u["post"].get("agency") else ""))
+        (st.error if any(u["dday"] <= 1 for u in urgent) else st.warning)(
+            f"⏰ 이번 주 마감 임박 체험단 {len(urgent)}건\n\n" + "\n\n".join(lines))
+    by_month = sponsor_value_by_month(posts)
+    this_m = f"{date.today():%Y-%m}"
+    year_total = sum(v for k, v in by_month.items() if k.startswith(f"{date.today():%Y}"))
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        kpi_card("이번 달 체험단 제공 가치", f"{by_month.get(this_m, 0):,}원", "방문 기한 기준", key="sp_k1")
+    with c2:
+        kpi_card(f"{date.today():%Y}년 누적", f"{year_total:,}원",
+                 f"체험단 {sum(1 for p in sp_posts if (p.get('visit_due') or p.get('created', ''))[:4] == f'{date.today():%Y}')}건",
+                 key="sp_k2")
+    with c3:
+        waiting = sum(1 for p in sp_posts if p.get("status") != "발행 완료")
+        kpi_card("진행 중 체험단", f"{waiting}건", "발행 전 (방문 예정·초안·수정)", key="sp_k3")
+    with st.expander("🎁 체험단 일정 등록 · 월별 제공 가치", expanded=False):
+        with st.form("add_sponsor", clear_on_submit=True):
+            st.markdown("**➕ 체험단 일정 등록** — 선정되면 바로 등록해 두고, 다녀온 뒤 방문 후기 탭에서 원고를 연결하세요.")
+            f1, f2 = st.columns(2)
+            with f1:
+                shop = st.text_input("가게 이름", placeholder="예: 공릉 ○○돈까스")
+                kw = st.text_input("메인 키워드", placeholder="예: 공릉역 돈까스")
+                agency = st.text_input("체험단 플랫폼·업체", placeholder="예: 레뷰")
+            with f2:
+                visit = st.date_input("방문 기한", value=None)
+                post_due = st.date_input("포스팅 마감", value=None)
+                value = st.number_input("제공 가치(원)", 0, 10_000_000, step=5000)
+            memo = st.text_input("메모 (제공 내역·주의사항)", placeholder="예: 2인 세트 제공, 지도 첨부 필수")
+            if st.form_submit_button("등록", type="primary"):
+                if not (shop.strip() or kw.strip()):
+                    st.warning("가게 이름이나 키워드를 적어 주세요.")
+                else:
+                    data["posts"].insert(0, new_sponsor_record(shop.strip(), kw.strip(), agency.strip(),
+                                                               visit.isoformat() if visit else "",
+                                                               post_due.isoformat() if post_due else "", value, memo.strip()))
+                    save_data(data)
+                    st.toast("체험단 일정을 등록했어요 🎁")
+                    st.rerun()
+        if by_month:
+            mdf = pd.DataFrame([{"월": k, "제공 가치(원)": v} for k, v in by_month.items()]).set_index("월")
+            st.bar_chart(mdf, height=200, color=C["accent"])
+        else:
+            st.caption("제공 가치를 적은 체험단이 생기면 월별 합계가 여기에 그래프로 나와요.")
+
 def render(cfg):
     demo, has_naver = cfg.demo, cfg.has_naver
     nv_id, nv_sec, nv_kind = cfg.nv_id, cfg.nv_sec, cfg.nv_kind
@@ -69,15 +149,14 @@ def render(cfg):
     if up_file and st.button("이 백업으로 덮어쓰기"):
         try:
             restored = json.loads(up_file.getvalue().decode("utf-8"))
-            for k, v in EMPTY_DATA.items():
-                restored.setdefault(k, list(v))
-            save_data(restored)
+            save_data(normalize_data(restored))
             st.success("백업을 불러왔어요.")
             st.rerun()
         except Exception as e:
             st.error(f"불러오기 실패: {e}")
 
     _drafts_section(data, cfg)
+    _sponsor_dashboard(data)
 
     published = [p_ for p_ in posts if p_["status"] == "발행 완료" and p_.get("keyword")]
     top10 = sum(1 for p_ in published if p_["ranks"] and (p_["ranks"][-1].get("rank") or 101) <= 10)
@@ -143,18 +222,22 @@ def render(cfg):
                       + ([("체험단", "default")] if p_.get("sponsor") else []), key=f"bd_{p_['id']}")
             e1, e2, e3 = st.columns([1, 2, 1])
             with e1:
-                new_status = st.selectbox("상태", STATUSES, index=STATUSES.index(p_["status"]), key=f"st_{p_['id']}")
+                new_status = st.selectbox("상태", STATUSES, index=STATUSES.index(p_["status"]) if p_["status"] in STATUSES
+                                          else 1, key=f"st_{p_['id']}")
             with e2:
                 new_url = st.text_input("발행한 글 주소", p_.get("url", ""), key=f"url_{p_['id']}",
                                         placeholder="https://blog.naver.com/아이디/글번호")
             with e3:
                 planned = st.date_input("발행 예정일", value=date.fromisoformat(p_["planned"]) if p_.get("planned") else None,
                                         key=f"pl_{p_['id']}")
+            sp_edit = _sponsor_editor(p_) if p_.get("sponsor") else {}
             b1, b2, b3, _ = st.columns([1, 1.3, 1, 2])
             with b1:
                 if st.button("저장", key=f"sv_{p_['id']}", type="primary"):
                     p_.update({"status": new_status, "url": new_url.strip(),
                                "planned": planned.isoformat() if planned else ""})
+                    if p_.get("sponsor"):
+                        p_.update(sp_edit)
                     save_data(data)
                     st.rerun()
             with b2:

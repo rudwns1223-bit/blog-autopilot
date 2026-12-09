@@ -3,7 +3,8 @@ services/media.py — 사진·이미지 처리 (Pillow)
 - prepare_images: 업로드 사진 → AI 전송용 JPEG(base64). 파일명+크기+해시로 캐시해 리런마다 다시 줄이지 않아요.
 - 한글 폰트: assets/fonts → 시스템 폰트 순서로 찾고, 못 찾으면 font_status()로 화면에 안내
 - 에디토리얼 요약 카드 / 매거진 썸네일 (같은 입력이면 캐시)
-- 사진 순서 ZIP, 이미지 카드 ZIP
+- 사진 순서 ZIP(옵션: GPS 삭제 · 966px · 워터마크), 이미지 카드 ZIP
+- 아이폰 HEIC/HEIF (pillow-heif 있을 때), EXIF 촬영 시각 정렬
 """
 import base64
 import functools
@@ -16,6 +17,16 @@ from pathlib import Path
 import streamlit as st
 
 from config import C
+
+try:                                    # 아이폰 HEIC/HEIF 사진 열기 (pillow-heif가 있을 때만)
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+    HEIF_OK = True
+except Exception:
+    HEIF_OK = False
+
+PHOTO_TYPES = ["jpg", "jpeg", "png", "webp", "heic", "heif"]
+NAVER_WIDTH = 966                       # 네이버 블로그 본문 최적 폭
 
 ASSET_FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 SYSTEM_FONTS = [
@@ -306,30 +317,104 @@ def safe_name(text: str, limit: int = 20) -> str:
     return t[:limit] or "photo"
 
 
+def is_heic(name: str) -> bool:
+    return name.lower().rsplit(".", 1)[-1] in ("heic", "heif")
+
+
+@st.cache_data(show_spinner=False, max_entries=512)
+def _shot_time(name: str, digest: str, _data: bytes) -> str:
+    """EXIF 촬영 시각 'YYYY:MM:DD HH:MM:SS' (없으면 빈 문자열)"""
+    from PIL import Image
+    try:
+        ex = Image.open(io.BytesIO(_data)).getexif()
+        t = ex.get_ifd(0x8769).get(36867) or ex.get(306) or ""     # DateTimeOriginal → DateTime
+        return str(t).strip("\x00 ")
+    except Exception:
+        return ""
+
+
+def sort_by_shot_time(files) -> tuple:
+    """업로드 사진을 촬영 시각순으로 → (정렬된 목록, 시각을 못 읽은 장수). 시각 없는 사진은 맨 뒤에 원래 순서대로"""
+    stamped = []
+    missing = 0
+    for i, f in enumerate(files or []):
+        data = f.getvalue()
+        t = _shot_time(f.name, file_digest(data), data)
+        missing += 0 if t else 1
+        stamped.append((t or "9999", i, f))
+    return [f for _, _, f in sorted(stamped, key=lambda x: (x[0], x[1]))], missing
+
+
+def process_photo(data: bytes, name: str, strip_gps: bool = True, width: int = 0, watermark: str = "") -> tuple:
+    """발행용 사진 1장 → (bytes, 확장자). 옵션이 하나도 없고 HEIC가 아니면 원본 그대로.
+    strip_gps: 위치(GPS) 정보 삭제 · width: 가로 폭 맞춤(작은 사진은 키우지 않음) · watermark: 우측 하단 반투명 글자"""
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else "jpg"
+    if not (strip_gps or width or watermark or is_heic(name)):
+        return data, ext
+    from PIL import Image, ImageDraw, ImageOps
+    try:
+        im = Image.open(io.BytesIO(data))
+        exif = im.getexif()
+        im = ImageOps.exif_transpose(im)
+    except Exception:
+        return data, ext                                # 못 여는 파일은 원본 그대로 (HEIC인데 pillow-heif 없음 등)
+    if 0x0112 in exif:
+        exif[0x0112] = 1                                # 이미 똑바로 돌렸으니 회전 정보는 '정방향'으로
+    if strip_gps and 0x8825 in exif:
+        del exif[0x8825]                                # GPS 정보 통째로 삭제
+    keep_alpha = ext == "png" and im.mode in ("RGBA", "LA")
+    im = im.convert("RGBA" if keep_alpha else "RGB")
+    if width and im.width > width:
+        im = im.resize((width, round(im.height * width / im.width)), Image.LANCZOS)
+    if watermark:
+        layer = Image.new("RGBA", im.size, (0, 0, 0, 0))
+        d = ImageDraw.Draw(layer)
+        f = _font(max(14, im.width // 38))
+        tw = d.textlength(watermark, font=f)
+        pad = max(10, im.width // 60)
+        x, y = im.width - tw - pad, im.height - f.size - pad * 1.3
+        d.text((x + 1, y + 1), watermark, font=f, fill=(0, 0, 0, 70))       # 밝은 사진에서도 보이게 옅은 그림자
+        d.text((x, y), watermark, font=f, fill=(255, 255, 255, 165))
+        im = Image.alpha_composite(im.convert("RGBA"), layer)
+        im = im if keep_alpha else im.convert("RGB")
+    buf = io.BytesIO()
+    if keep_alpha:
+        im.save(buf, format="PNG")
+        return buf.getvalue(), "png"
+    exif_bytes = exif.tobytes() if len(exif) else b""   # 촬영 시각 등은 남기고 (GPS는 위에서 지움)
+    im.save(buf, format="JPEG", quality=90, exif=exif_bytes)
+    return buf.getvalue(), "jpg"
+
+
 @st.cache_data(show_spinner=False, max_entries=16)
-def _zip_photos(blobs: tuple, order: tuple) -> tuple:
+def _zip_photos(blobs: tuple, order: tuple, strip_gps: bool = False, width: int = 0, watermark: str = "") -> tuple:
     by_name = dict(blobs)
     buf = io.BytesIO()
     mapping = {}
+    used = set()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for n, orig, desc in order:
-            if orig not in by_name:
+            if orig not in by_name or orig in used:
                 continue
-            ext = orig.rsplit(".", 1)[-1].lower()
+            data, ext = process_photo(by_name[orig], orig, strip_gps, width, watermark)
             new = f"{n:02d}_{safe_name(desc)}.{ext}"
-            z.writestr(new, by_name[orig])
+            z.writestr(new, data)
             mapping[orig] = new
-        for name, data in blobs:
+            used.add(orig)
+        for name, raw in blobs:
             if name not in mapping:
-                z.writestr(f"99_후보_{name}", data)
+                data, ext = process_photo(raw, name, strip_gps, width, watermark)
+                stem = name.rsplit(".", 1)[0]
+                z.writestr(f"99_후보_{stem}.{ext}", data)
     return buf.getvalue(), mapping
 
 
-def photos_zip(files, order: list) -> tuple:
+def photos_zip(files, order: list, strip_gps: bool = False, width: int = 0, watermark: str = "") -> tuple:
     """원고 순서대로 01_설명.jpg … 로 이름을 바꾼 ZIP. 본문에 안 쓴 사진은 99_후보_원래이름
-    order = [(번호, 원래 파일명, 설명)] (domain.parser.photo_order 결과)"""
+    order = [(번호, 원래 파일명, 설명)] (domain.parser.photo_order 결과)
+    옵션: strip_gps(GPS 삭제) · width(가로 폭, 0이면 그대로) · watermark(우측 하단 글자, 빈칸이면 없음)"""
     blobs = tuple((f.name, f.getvalue()) for f in files)
-    return _zip_photos(blobs, tuple(tuple(o) for o in order))
+    return _zip_photos(blobs, tuple(tuple(o) for o in order), strip_gps, width, watermark)
 
 
 def cards_zip(cards: list) -> bytes:

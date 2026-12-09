@@ -9,8 +9,8 @@ import streamlit as st
 from config import Settings
 from domain.analyzer import _num_tokens, copied_from_sample
 from domain.parser import parse_post
-from domain.prompts import (POLISH_PROMPT, QUESTION_PROMPT, SECTION_IMG_PROMPT, SEED_SYSTEM, SPONSOR_PROMPT,
-                            TITLE_PROMPT, VERIFY_PROMPT, seed_prompt)
+from domain.prompts import (POLISH_PROMPT, QUESTION_PROMPT, RECEIPT_PROMPT, SECTION_IMG_PROMPT, SEED_SYSTEM,
+                            SPONSOR_PROMPT, STYLE_PROFILE_PROMPT, TITLE_PROMPT, VERIFY_PROMPT, seed_prompt)
 from services.llm import call_llm, extract_json, strip_think
 from services.naver_api import verify_snippets
 
@@ -140,3 +140,51 @@ def auto_verify(cfg: Settings, blocks: list, kw: str) -> dict:
     for l in rest:
         results.setdefault(l, {"status": "못찾음", "link": "", "note": ""})
     return results
+
+
+# ════════════════════════════════════════════════════════════════
+# Phase 2 — 말투 프로필 · 영수증/메뉴판 추출
+# ════════════════════════════════════════════════════════════════
+def build_style_profile(cfg: Settings, posts: list) -> str:
+    """내 블로그 최근 글(제목+요약) 10~20편 → 추상적인 말투 규칙 (예문·고유명사 없이)"""
+    listing = "\n\n".join(f"[글 {i}] {p['title']}\n{p.get('desc', '')[:600]}" for i, p in enumerate(posts[:20], 1))
+    raw, _ = ask(cfg, STYLE_PROFILE_PROMPT, f"[최근 글]\n{listing}", temperature=0.3, max_tokens=2000)
+    lines = [l.strip() for l in strip_think(raw).splitlines() if l.strip().startswith("-")]
+    return "\n".join(lines[:12])
+
+
+def extract_receipt(cfg: Settings, images: list) -> dict:
+    """사진 속 영수증·메뉴판·간판 → {가게이름, 먹은메뉴[{이름,가격,수량}], 총결제금액, 주소, 전화, 영업시간, 메뉴판}"""
+    if not images:
+        return {}
+    raw, _ = ask(cfg, RECEIPT_PROMPT, f"사진 {len(images)}장입니다. 글자가 있는 사진만 읽어 주세요.",
+                 temperature=0.1, max_tokens=3000, images=images[:16])
+    got = extract_json(raw, "object")
+    return got if isinstance(got, dict) else {}
+
+
+def receipt_to_fields(info: dict, current: dict) -> dict:
+    """추출 결과 → 가게 정보 입력칸 값 (이미 적어 둔 칸은 덮어쓰지 않아요, 메뉴는 합쳐요)"""
+    out = {}
+    if info.get("가게이름") and not current.get("f_shop"):
+        out["f_shop"] = info["가게이름"]
+    menu = info.get("먹은메뉴") or []
+    parts = []
+    for m in menu:
+        if not m.get("이름"):
+            continue
+        q = m.get("수량")
+        parts.append(f"{m['이름']}{f' x{q}' if q and str(q) not in ('1', '') else ''} {m.get('가격') or ''}".strip())
+    if not parts and info.get("메뉴판"):
+        parts = [f"{m.get('이름', '')} {m.get('가격') or ''}".strip() for m in info["메뉴판"][:6] if m.get("이름")]
+        parts = ["(메뉴판) " + ", ".join(parts)] if parts else []
+    menu_txt = ", ".join(parts)
+    if info.get("총결제금액"):
+        menu_txt += (" / " if menu_txt else "") + f"총 {info['총결제금액']}"
+    if menu_txt:
+        cur = (current.get("f_menu") or "").strip()
+        out["f_menu"] = menu_txt if not cur else (cur if menu_txt in cur else f"{cur} / {menu_txt}")
+    for src, key in (("주소", "f_addr"), ("전화", "f_tel"), ("영업시간", "f_hours")):
+        if info.get(src) and not current.get(key):
+            out[key] = info[src]
+    return out

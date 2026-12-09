@@ -102,7 +102,7 @@ IMAGE_NEG = ", no text, no letters, no watermark"
 DISCLOSURE = "본 포스팅은 업체로부터 제품(서비스)을 무상으로 제공받아 솔직하게 작성했습니다."
 
 
-STATUSES = ["초안", "사진 넣는 중", "발행 완료", "수정 필요"]
+STATUSES = ["방문 예정", "초안", "사진 넣는 중", "발행 완료", "수정 필요"]
 
 
 SEASON_EVENTS = [  # (월, 일, 이름, 키워드) — 날짜가 매년 같은 날만
