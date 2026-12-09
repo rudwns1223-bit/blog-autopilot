@@ -1,0 +1,81 @@
+# 블로그 오토파일럿 2.0 — 설계안
+
+## 1. 폴더 구조
+
+```
+blog-autopilot/
+├─ app.py                  현관: 화면 설정 → 테마 → 비밀번호 잠금 → 사이드바 → 탭 6개 연결
+├─ config.py               상수·팔레트·CSS·모델 목록·시즌 시드·글 유형·Settings(사이드바 선택값 묶음)
+├─ services/               바깥 세상과 통신 (Streamlit 화면 코드 없음)
+│  ├─ naver_api.py         검색광고, 블로그·뉴스·지역 검색, 데이터랩, RSS, 순위, 문서수 병렬 조회
+│  ├─ llm.py               call_llm() → (text, meta) 순수 함수, 재시도·폴백, 이미지 생성
+│  ├─ storage.py           보관함 저장소 추상화 (GitHub / 서버 파일 / 세션) + 자동 임시저장
+│  └─ media.py             사진 전처리(캐시), 한글 폰트, 요약 카드·매거진 썸네일, ZIP
+├─ domain/                 블로그 로직
+│  ├─ prompts.py           모든 프롬프트 템플릿
+│  ├─ analyzer.py          키워드 점수, 품질검사, 유사 문장, 체험단 검사, 발행 준비도, 팩트체크 보조
+│  ├─ parser.py            AI 답 → 원고 구조, 표·카드 내용 추출, 발행용 HTML
+│  ├─ writer.py            AI 작업 흐름 (생성·검수·제목·시드·인터뷰·체험단·섹션 사진·자동 확인)
+│  └─ demo.py              데모 데이터
+├─ ui/
+│  ├─ sidebar.py           키·모델 입력 → Settings 반환
+│  ├─ components.py        지표 카드, 발행 준비도, 원고 결과 화면, 점수 올리기, 발행 도구, commit_post
+│  ├─ tab_discover.py      🔥 주제 발굴
+│  ├─ tab_review.py        ✍️ 방문 후기
+│  ├─ tab_info.py          📚 정보성 글
+│  ├─ tab_archive.py       🗂 보관함 (+ 자동 임시저장 복구)
+│  ├─ tab_calendar.py      📅 시즌 캘린더
+│  └─ tab_guide.py         📌 운영 가이드
+├─ assets/fonts/           나눔고딕 Bold·ExtraBold (OFL) — 카드 한글 폰트 1순위
+├─ .streamlit/config.toml  테마
+├─ requirements.txt / packages.txt / secrets.toml.example
+```
+
+**의존 방향**: `ui → domain → services → config` 한 방향만. 서비스 함수는 `cfg`(Settings)나 키를 인자로 받고 전역 변수를 읽지 않아요.
+
+## 2. 핵심 흐름
+
+```
+사이드바 ─► Settings(cfg) ─► 각 탭 render(cfg)
+                               │
+  버튼 클릭 ─► domain.writer.write_post(cfg, …) ─► services.llm.call_llm() → (text, meta)
+                               │
+                 ui.components.commit_post(slot, post, kw)
+                   ├─ st.session_state[slot] = post      (화면 표시)
+                   └─ services.storage.autosave_draft()   (자동 임시저장 · 데모 제외)
+```
+
+## 3. Phase별 변경 명세
+
+### Phase 1 — 아키텍처 리팩토링 & 병목·버그 (이번)
+| 항목 | 변경 내용 | 파일 |
+|---|---|---|
+| 모듈 분리 | 3,288줄 단일 파일 → 22개 모듈. 탭은 `render(cfg)` 함수 | 전체 |
+| 전역 `LLM_META` 제거 | `call_llm()`이 `(text, meta)` 반환. 재시도 안내는 `notify` 콜백 | services/llm.py, domain/writer.py |
+| 사진 재처리 | `_prep_one(name, size, md5, _data)` `@st.cache_data` → 같은 사진은 리런해도 다시 줄이지 않음 | services/media.py |
+| 카드·ZIP 재생성 | `make_card`·`make_magazine_thumbnail`·사진 ZIP 캐시 | services/media.py |
+| 문서수 조회 | 최대 40개 → `ThreadPoolExecutor(5)` 병렬 + 진행률 + 429 재시도 + 1시간 캐시 | services/naver_api.py, ui/tab_discover.py |
+| 키워드 입력 시 자동 검색 | 상위 노출 글은 버튼·인터뷰·원고 생성 때만 1회 조회, 키워드별 세션 캐시 | ui/tab_review.py |
+| 한글 폰트 | `assets/fonts` → 시스템 폰트 → 실패 시 화면·사이드바 안내 | services/media.py, ui/components.py |
+| 자동 임시저장 | 생성·다시 쓰기·검수·자동 수정·직접 수정 직후 저장(최근 15개), 보관함에서 복구 | services/storage.py, ui/components.py, ui/tab_archive.py |
+| 저장소 추상화 | github / local(비밀번호 있을 때) / session. GitHub 409 충돌 시 최신 sha로 1회 재시도 | services/storage.py |
+| 복사 버튼 보안 | 원고 HTML을 스크립트에 넣을 때 `< > &` 이스케이프, `st.iframe` 우선 사용 | ui/components.py |
+| 디자인 정돈 | 제목 위계(h3/h4), 라벨 굵기, 비활성 버튼, 구역 제목 컴포넌트 `section_title` | config.py |
+
+### Phase 2 — 맛집 파워블로거 킬러 기능 6종 (예정)
+| 기능 | 주요 변경 |
+|---|---|
+| 빈집 분석 | `naver_api.blog_top_dates()` 상위 10개 postdate → `analyzer.vacancy_score()` 평균 경과일·6개월+ 노후 비율·빈집 점수 → 표·TOP5 |
+| 사진 프로 파이프라인 | `media`: HEIC(pillow-heif 선택 설치), EXIF 촬영시각 정렬, ZIP 옵션(GPS 삭제·966px·워터마크) |
+| 영수증·메뉴판 추출 | `writer.extract_receipt()` 비전 JSON → 가게 이름·메뉴+가격·총액 자동 채우기 |
+| 동적 말투 프로필 | 설정의 블로그 ID → RSS 10~20편 → `writer.build_style_profile()` 저장. `copied_from_sample`이 보관함 전체 + RSS 요약까지 교차 검사 |
+| 내부 링크 추천 | `analyzer.related_posts()` 지역·메뉴 토큰 매칭 → "함께 보면 좋은 글" 블록 삽입 |
+| 체험단 CRM | 레코드에 `visit_due/post_due/benefit_value/agency`, 보관함 D-Day 배너·월별 제공 가치 KPI |
+
+### Phase 3 — 상용급 UX·에디터 (예정)
+| 기능 | 주요 변경 |
+|---|---|
+| 360px 모바일 미리보기 | `ui/components.mobile_preview()` 네이버 앱 폭 시뮬레이터 |
+| 제목 CTR 진단 | 24자 컷라인, 키워드 앞배치, 숫자 포함, 광고성 금칙어 배지 |
+| 스마트에디터 복사 옵션 | 깔끔 서식 / 사진 자리 제거 / 해시태그 원클릭 |
+| 배포 패키지 | requirements·packages 최종 정리, 설치 가이드 갱신 |
