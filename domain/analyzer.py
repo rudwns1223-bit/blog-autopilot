@@ -302,34 +302,102 @@ def upcoming_events(today: date, weeks: int = 10) -> list:
 # ════════════════════════════════════════════════════════════════
 # Phase 2 — 빈집 분석 · 내부 링크 · 체험단 CRM
 # ════════════════════════════════════════════════════════════════
-def vacancy_stats(dates: list, today: date = None) -> dict:
-    """상위 10개 글 작성일 → 평균 경과일 / 6개월(180일) 이상 노후 글 비율 / 빈집 점수(0~100)
-    네이버 블로그 검색은 최신 글을 많이 올려 줘서 1년 넘은 글이 상위에 남는 경우가 드물어요.
-    그래서 '평균 4개월이면 만점'으로 잡고, 3개월·6개월 넘은 글 비율을 함께 봐요.
-      빈집 점수 = 평균 경과일(120일 = 50점) + 3개월 넘은 글 비율(30점) + 6개월 넘은 글 비율(20점)"""
+def _title_match(title: str, kw: str) -> float:
+    """제목이 키워드를 그대로 담으면 1, 단어만 다 들어 있으면 0.5, 아니면 0"""
+    t = (title or "").replace(" ", "")
+    k = (kw or "").replace(" ", "")
+    if k and k in t:
+        return 1.0
+    toks = [x for x in (kw or "").split() if len(x) >= 2]
+    return 0.5 if toks and all(x in t for x in toks) else 0.0
+
+
+def vacancy_stats(dates: list, titles: list = None, kw: str = "", today: date = None) -> dict:
+    """상위 10개 글 → 평균 경과일 / 6개월 넘은 글 비율 / 제목 일치 / 빈집 점수(0~100)
+    네이버 블로그 검색은 최신 글을 많이 올려 줘서 '오래된 글'만으로는 거의 다 꽉 참으로 나와요.
+    그래서 '상위 글이 이 키워드를 제목에 정확히 노리고 썼는지'를 가장 크게 봐요.
+      빈집 점수 = 제목에 키워드가 없는 비율(40) + 평균 경과일(120일 = 35) + 3개월 넘은 글 비율(25)
+    제목 정보가 없으면(예전 결과) 날짜만으로: 평균 경과일(50) + 3개월(30) + 6개월(20)"""
     today = today or date.today()
-    ages = []
-    for d in dates or []:
+    ages, matches = [], []
+    for i, d in enumerate(dates or []):
         try:
             ages.append(max((today - datetime.strptime(str(d)[:8], "%Y%m%d").date()).days, 0))
         except ValueError:
-            continue
-    if not ages:
-        return {"평균경과일": None, "노후비율": None, "빈집점수": None}
-    avg = sum(ages) / len(ages)
-    old90 = sum(1 for a in ages if a >= 90) / len(ages)
-    old180 = sum(1 for a in ages if a >= 180) / len(ages)
-    score = round(50 * min(avg / 120, 1) + 30 * old90 + 20 * old180)
-    return {"평균경과일": round(avg), "노후비율": round(old180 * 100), "빈집점수": score}
+            pass
+        if titles and i < len(titles):
+            matches.append(_title_match(titles[i], kw))
+    if not ages and not matches:
+        return {"평균경과일": None, "노후비율": None, "제목일치": None, "빈집점수": None}
+    avg = sum(ages) / len(ages) if ages else 0
+    old90 = sum(1 for a in ages if a >= 90) / len(ages) if ages else 0
+    old180 = sum(1 for a in ages if a >= 180) / len(ages) if ages else 0
+    if matches:
+        match = sum(matches) / len(matches)
+        score = round(40 * (1 - match) + 35 * min(avg / 120, 1) + 25 * old90)
+        exact = f"{sum(1 for m in matches if m == 1)}/{len(matches)}"
+    else:
+        score = round(50 * min(avg / 120, 1) + 30 * old90 + 20 * old180)
+        exact = None
+    return {"평균경과일": round(avg) if ages else None, "노후비율": round(old180 * 100) if ages else None,
+            "제목일치": exact, "빈집점수": score}
 
 
-VACANCY_EMPTY, VACANCY_MID = 55, 25
+VACANCY_EMPTY, VACANCY_MID = 50, 25
 
 
 def vacancy_label(score) -> str:
     if score is None:
         return "-"
     return "🏚 빈집" if score >= VACANCY_EMPTY else ("보통" if score >= VACANCY_MID else "꽉 참")
+
+
+REGION_MODIFIERS = ("배달", "포장", "맛집", "카페", "술집", "데이트", "브런치", "회식", "모임", "혼밥", "디저트", "가볼만한곳")
+
+
+def split_region(region: str) -> tuple:
+    """'공릉배달' → ('공릉', '배달', '공릉') · '공릉역' → ('공릉역', '', '공릉') · '성수 브런치' → ('성수', '브런치', '성수')
+    (장소, 메뉴·상황 단어, 키워드 거르기용 핵심 지명)"""
+    r = (region or "").strip()
+    if not r:
+        return "", "", ""
+    parts = r.split()
+    place, modifier = parts[0], " ".join(parts[1:])
+    if not modifier:
+        for m in REGION_MODIFIERS:
+            if place.endswith(m) and len(place) > len(m) + 1:
+                place, modifier = place[: -len(m)], m
+                break
+    core = re.sub(r"(역|동|구|시)$", "", place) if len(place) > 2 else place
+    return place, modifier, core
+
+
+def season_words(month: int) -> list:
+    from config import FOOD_SEASON_SEEDS
+    return FOOD_SEASON_SEEDS.get(month, [])
+
+
+def build_seeds(category: str, month: int, region: str) -> list:
+    """시드 키워드 기본값. 시드는 '출발점'일 뿐이고, 검색광고 API가 시드마다 실제로 검색되는 연관 키워드를
+    수십~수백 개씩 찾아와요. 그래서 '지역+시즌 음식'처럼 아무도 안 치는 조합보다
+    실제로 많이 치는 짧은 조합 몇 개 + 이번 달 시즌 메뉴 몇 개가 더 많이·정확하게 찾아요."""
+    from config import CATEGORY_SEEDS
+    if category != "맛집·카페":
+        return list(CATEGORY_SEEDS[category])
+    season = season_words(month)
+    place, modifier, _ = split_region(region)
+    if not place:
+        return list(season)
+    seeds = []
+    if modifier:
+        seeds += [f"{place} {modifier}", f"{place} {modifier} 추천"]
+    seeds += [f"{place} 맛집", f"{place} 카페", f"{place} 술집", f"{place} 데이트"]
+    # 시즌 메뉴는 '음식 이름'만 지역과 붙여요 (크리스마스 케이크·연말 모임 같은 행사는 지역 없이도 넣어요)
+    events = ("크리스마스", "연말", "송년", "신년", "설날", "추석", "발렌타인", "어버이날", "가정의달", "졸업", "입학",
+              "할로윈", "빼빼로", "수능", "복날", "휴가", "피크닉", "벚꽃", "단풍")
+    foods = [s for s in season if not any(e in s for e in events)]
+    seeds += [f"{place} {s}" for s in foods[:4]]
+    return list(dict.fromkeys(seeds))[:15]
 
 
 GENERIC_TOKENS = {"맛집", "카페", "추천", "후기", "가격", "메뉴", "예약", "주차", "웨이팅", "포장", "배달", "근처", "주변",
