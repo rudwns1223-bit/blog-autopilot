@@ -1153,8 +1153,9 @@ def _hex(h: str) -> tuple:
     return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
 
 
-def make_card(title: str, lines: list, footer: str, thumbnail: bool = False) -> bytes:
-    """에디토리얼 인포그래픽 카드 1080×1080: 크림 바탕 + 둥근 흰 카드 + 그림자 + 포인트 바 + 번호 배지"""
+def make_card(title: str, lines: list, footer: str, thumbnail: bool = False, photo: bytes = None) -> bytes:
+    """에디토리얼 인포그래픽 카드 1080×1080: 크림 바탕 + 둥근 흰 카드 + 그림자 + 포인트 바 + 번호 배지
+    photo를 주면 카드 위쪽에 사진을 넣어요 (섹션 카드용)"""
     if thumbnail:
         return make_magazine_thumbnail(title, None, footer)
     from PIL import Image, ImageDraw, ImageFilter
@@ -1169,7 +1170,11 @@ def make_card(title: str, lines: list, footer: str, thumbnail: bool = False) -> 
     t_rows = len(_wrap(probe, title, _font(60), W - 2 * m - 112)[:2])
     l_rows = [len(_wrap(probe, ln, _font(42), W - 2 * m - 112 - 76)[:2]) for ln in lines[:5]]
     content_h = 70 + 44 + 76 * t_rows + 18 + 44 + sum(54 * r + 34 for r in l_rows) + 40
-    card_h = max(min(content_h, W - 200), 560)
+    photo_h = 0
+    if photo:
+        photo_h = max(220, min(380, (W - 160) - content_h))     # 남는 공간만큼 사진 높이
+        content_h += photo_h
+    card_h = max(min(content_h, W - 160), 560)
     top = (W - 70 - card_h) // 2
     bottom = top + card_h
     shadow = Image.new("RGBA", (W, W), (0, 0, 0, 0))
@@ -1178,12 +1183,23 @@ def make_card(title: str, lines: list, footer: str, thumbnail: bool = False) -> 
     mask = Image.new("L", (W, W), 0)
     ImageDraw.Draw(mask).rounded_rectangle([m, top, W - m, bottom], 36, fill=255)
     layer = Image.new("RGB", (W, W), card)
-    ImageDraw.Draw(layer).rectangle([m, top, W - m, top + 16], fill=accent)   # 상단 포인트 바 (모서리 안쪽)
+    if photo:
+        try:
+            from PIL import ImageOps
+            import io as _io
+            ph = ImageOps.exif_transpose(Image.open(_io.BytesIO(photo))).convert("RGB")
+            ph = ImageOps.fit(ph, (W - 2 * m, photo_h), method=Image.LANCZOS)
+            layer.paste(ph, (m, top))
+        except Exception:
+            ImageDraw.Draw(layer).rectangle([m, top, W - m, top + photo_h], fill=_hex(C["sand"]))
+        ImageDraw.Draw(layer).rectangle([m, top + photo_h, W - m, top + photo_h + 10], fill=accent)
+    else:
+        ImageDraw.Draw(layer).rectangle([m, top, W - m, top + 16], fill=accent)   # 상단 포인트 바 (모서리 안쪽)
     img.paste(layer, (0, 0), mask)
     d = ImageDraw.Draw(img)
     d.rounded_rectangle([m, top, W - m, bottom], 36, outline=line_c, width=2)
 
-    x0, y = m + 56, top + 70
+    x0, y = m + 56, top + 70 + photo_h - (20 if photo else 0)
     d.text((x0, y), "SUMMARY", font=_font(26), fill=accent)
     y += 44
     for r in _wrap(d, title, _font(60), W - 2 * m - 112)[:2]:
@@ -2148,10 +2164,135 @@ def show_polish_button(state_key: str, evidence: str, kw: str, images=None):
                 st.error(f"검수 실패: {e}")
 
 
+SECTION_IMG_PROMPT = """You write short English photo prompts for blog section cards.
+For each Korean section (title + items), describe ONE realistic, appetizing editorial photo that fits the section's mood.
+Rules: photo description only; no text, no letters, no logos, no brand names, no recognizable faces; 15-30 words each.
+Output JSON only: {"<section title exactly as given>": "<prompt>", ...}"""
+
+
+def section_image_prompts(sections: list, kw: str) -> dict:
+    """섹션 카드마다 어울리는 영문 사진 프롬프트 (AI 1회 호출). 실패하면 기본 문장"""
+    base = (f"Warm editorial lifestyle photo for a Korean blog post about {kw}, soft natural light, "
+            "shallow depth of field, cozy seasonal mood")
+    if demo or not has_ai or not sections:
+        return {t: base for t, _ in sections}
+    listing = "\n".join(f"- {t}: {', '.join(l[:5])}" for t, l in sections)
+    try:
+        raw = call_llm(provider, model, ai_key, SECTION_IMG_PROMPT, f"Blog keyword: {kw}\nSections:\n{listing}",
+                       temperature=0.6, max_tokens=2000, fallback=gemini_fallback)
+        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
+        m_ = re.search(r"\{.*\}", raw, flags=re.S)
+        got = json.loads(m_.group(0)) if m_ else {}
+    except Exception:
+        got = {}
+    return {t: (got.get(t) or base) for t, _ in sections}
+
+
+def group_fact_blocks(body: str, unv: list) -> list:
+    """확인할 줄을 매장(◾)·섹션 단위로 묶기 → [{name, lines}]"""
+    want = set(unv)
+    blocks, name, section = [], "", "도입·요약"
+    for raw in body.splitlines():
+        t = raw.strip()
+        if t.startswith("▶"):
+            section, name = t.lstrip("▶ ").split(":")[0].strip(), ""
+            continue
+        if t.startswith("◾"):
+            name = re.sub(r"\s*\(.*?\)", "", t.lstrip("◾ ").replace("**", "")).strip()
+            continue
+        if t.startswith(("❓", "☑️")):
+            section, name = ("자주 묻는 질문" if t.startswith("❓") else "체크리스트"), ""
+            continue
+        if t in want:
+            label = name or section
+            if not blocks or blocks[-1]["name"] != label:
+                blocks.append({"name": label, "lines": []})
+            blocks[-1]["lines"].append(t)
+    return blocks
+
+
+VERIFY_PROMPT = """너는 꼼꼼한 팩트체커야. [블록]마다 원고 줄들이 [근거 자료](네이버 뉴스·블로그 요약)로 뒷받침되는지 판단한다.
+- 판정: "확인"(근거 자료에 같은 숫자·날짜가 있음, 60만원=600,000원처럼 표기만 다른 것도 확인), "다름"(근거 자료에 다른 숫자·날짜가 있음), "못찾음"(관련 정보 없음).
+- 근거는 자료 번호로. "다름"이면 자료에 적힌 값을 note에 적는다.
+- 일반적인 조언(혼잡하니 일찍 가세요 등)은 "확인"이 아니라 "일반"으로 판정한다.
+JSON 배열만 출력: [{"line": "원고 줄 그대로", "status": "확인|다름|못찾음|일반", "source": 번호 또는 null, "note": "짧게"}]"""
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _verify_snippets(query: str, cid: str, csec: str, kind: str) -> list:
+    clean = lambda x: html.unescape(re.sub(r"<[^>]+>", "", x or "")).strip()
+    out = []
+    for src, sort, n in (("news", "sim", 6), ("blog", "sim", 4)):
+        try:
+            r = requests.get(NAVER_ENDPOINTS[kind][src], params={"query": query, "display": n, "sort": sort},
+                             headers=naver_headers(kind, cid, csec), timeout=10)
+            r.raise_for_status()
+            for it in r.json().get("items", []):
+                out.append({"title": clean(it.get("title")), "desc": clean(it.get("description")),
+                            "link": it.get("originallink") or it.get("link", "")})
+        except Exception:
+            continue
+    return out
+
+
+def _num_tokens(text: str) -> set:
+    """60만원·600,000원·12월 20일 → 비교용 숫자 표기 모음"""
+    toks = set()
+    for m_ in re.finditer(r"(\d[\d,]*)\s?(만)?\s?원", text):
+        v = int(m_.group(1).replace(",", "")) * (10000 if m_.group(2) else 1)
+        toks.add(f"{v}원")
+    for m_ in re.finditer(r"(\d{1,2})월\s?(\d{1,2})일", text):
+        toks.add(f"{int(m_.group(1))}/{int(m_.group(2))}")
+    for m_ in re.finditer(r"\b(\d{1,2})/(\d{1,2})\b", text):
+        toks.add(f"{int(m_.group(1))}/{int(m_.group(2))}")
+    return toks
+
+
+def auto_verify(blocks: list, kw: str) -> dict:
+    """매장별로 네이버 뉴스·블로그를 찾아 원고 숫자와 대조 → {줄: {status, link, note}}"""
+    core = " ".join(kw.split()[1:]) if len(kw.split()) >= 3 else kw
+    results, bundle, refs = {}, [], []
+    for b_ in blocks:
+        snips = _verify_snippets(f"{b_['name']} {core}".strip(), nv_id, nv_sec, nv_kind) if has_naver else []
+        start = len(refs) + 1
+        refs.extend(snips)
+        idx_text = "\n".join(f"[{start + i}] {sn['title']} — {sn['desc']}" for i, sn in enumerate(snips)) or "(없음)"
+        bundle.append(f"[블록] {b_['name']}\n원고 줄:\n" + "\n".join(f"- {l}" for l in b_["lines"]) +
+                      f"\n근거 자료:\n{idx_text}")
+        # 1차: 숫자 표기 직접 대조 (AI 없이도 동작)
+        snip_toks = set().union(*[_num_tokens(sn["title"] + " " + sn["desc"]) for sn in snips]) if snips else set()
+        for l in b_["lines"]:
+            lt = _num_tokens(l)
+            if lt and lt <= snip_toks:
+                src = next((i for i, sn in enumerate(snips) if lt & _num_tokens(sn["title"] + " " + sn["desc"])), 0)
+                results[l] = {"status": "확인", "link": snips[src]["link"], "note": "숫자 일치"}
+    # 2차: AI 대조 (표기가 다르거나 일부만 맞는 줄)
+    rest = [l for b_ in blocks for l in b_["lines"] if l not in results]
+    if rest and has_ai and not demo:
+        try:
+            raw = call_llm(provider, model, ai_key, VERIFY_PROMPT, "\n\n".join(bundle), temperature=0.1,
+                           max_tokens=6000, fallback=gemini_fallback)
+            raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
+            m_ = re.search(r"\[.*\]", raw, flags=re.S)
+            for it in (json.loads(m_.group(0)) if m_ else []):
+                line = it.get("line", "").strip()
+                match = next((l for l in rest if l == line or l[:30] == line[:30]), None)
+                if not match:
+                    continue
+                src = it.get("source")
+                link = refs[src - 1]["link"] if isinstance(src, int) and 0 < src <= len(refs) else ""
+                results[match] = {"status": it.get("status", "못찾음"), "link": link, "note": it.get("note", "")}
+        except Exception:
+            pass
+    for l in rest:
+        results.setdefault(l, {"status": "못찾음", "link": "", "note": ""})
+    return results
+
+
 def show_post(post: dict, kw: str, key: str, photos_target: int = 0, target_lo: int = 0, sponsor: list = None,
               info_mode: bool = False):
     q = quality_check(post["본문"], kw, photos_target)
-    extra, unv = [], []
+    extra, unv, ukeys, checked = [], [], [], 0
     if info_mode:
         unv = unverified_number_lines(post["본문"])
         ukeys = [f"unv_{key}_{hashlib.md5(l.encode()).hexdigest()[:8]}" for l in unv]
@@ -2161,10 +2302,47 @@ def show_post(post: dict, kw: str, key: str, photos_target: int = 0, target_lo: 
     score, items = readiness(post, kw, q, photos_target, target_lo, my_recent_posts(), sponsor, extra)
     show_readiness(score, items)
     if info_mode and unv:
-        with st.expander(f"🔎 발행 전에 공식 채널에서 확인할 숫자 {len(unv)}줄"):
-            st.caption("출처 번호가 없는 가격·날짜예요. AI가 잘못 알고 있을 수 있으니 공식 사이트·앱에서 한 번씩 확인해 주세요.")
-            for line, k in zip(unv, ukeys):
-                st.checkbox(line[:120], key=k)
+        vres = st.session_state.get(f"verify_{key}", {})
+        left_n = len(unv) - checked
+        with st.expander(f"🔎 발행 전에 확인할 숫자 {len(unv)}줄 (남은 {left_n}줄)", expanded=bool(vres)):
+            v1, v2 = st.columns([1.3, 2])
+            with v1:
+                if st.button("🤖 자동으로 확인하기", type="primary", width="stretch", key=f"verify_btn_{key}",
+                             disabled=not (has_naver or demo),
+                             help="매장별로 네이버 뉴스·블로그를 찾아 원고 숫자와 대조해요. 확인된 줄은 자동으로 체크돼요."):
+                    with st.spinner("매장별로 기사·블로그를 찾아 대조하는 중... (30초~1분)"):
+                        blocks = group_fact_blocks(post["본문"], unv)
+                        vres = auto_verify(blocks, kw) if not demo else {
+                            l: {"status": ["확인", "못찾음", "다름"][i % 3], "link": "https://example.com", "note": "데모"}
+                            for i, l in enumerate(unv)}
+                    st.session_state[f"verify_{key}"] = vres
+                    for line, k in zip(unv, ukeys):
+                        if vres.get(line, {}).get("status") in ("확인", "일반"):
+                            st.session_state[k] = True
+                    st.rerun()
+            with v2:
+                if vres:
+                    cnt = {s_: sum(1 for v in vres.values() if v["status"] == s_) for s_ in ("확인", "일반", "다름", "못찾음")}
+                    st.caption(f"✅ 확인 {cnt['확인']} · 💬 일반 조언 {cnt['일반']} · ⚠️ 출처와 다름 {cnt['다름']} · "
+                               f"❓ 못 찾음 {cnt['못찾음']} — ⚠️·❓ 줄만 공식 채널에서 직접 확인하면 돼요.")
+                else:
+                    st.caption("버튼을 누르면 출처에서 확인된 줄은 자동 체크되고, 출처와 다르거나 못 찾은 줄만 남아요.")
+            icon = {"확인": "✅", "일반": "💬", "다름": "⚠️", "못찾음": "❓"}
+            blocks = group_fact_blocks(post["본문"], unv)
+            kmap = dict(zip(unv, ukeys))
+            order = {"다름": 0, "못찾음": 1, "": 2, "일반": 3, "확인": 4}
+            for b_ in sorted(blocks, key=lambda b: min(order.get(vres.get(l, {}).get("status", ""), 2) for l in b["lines"])):
+                st.markdown(f"**{b_['name']}**")
+                for line in b_["lines"]:
+                    v = vres.get(line, {})
+                    tag = icon.get(v.get("status", ""), "")
+                    note = f" — {v['note']}" if v.get("note") and v.get("status") in ("다름",) else ""
+                    lc1, lc2 = st.columns([6, 1])
+                    with lc1:
+                        st.checkbox(f"{tag} {line[:110]}{note}", key=kmap[line])
+                    with lc2:
+                        if v.get("link"):
+                            st.link_button("출처", v["link"], width="stretch")
     if q["예전 글과 겹침"]:
         st.error(f"⚠️ 예전 블로그 글과 똑같은 문장 {len(q['예전 글과 겹침'])}개 — 그대로 올리면 네이버가 유사 문서로 볼 수 있어요. "
                  "'검수 및 다듬기'를 누르거나 직접 바꿔주세요:\n\n" + "\n".join(f"- {h}" for h in q["예전 글과 겹침"][:8]))
@@ -2699,6 +2877,40 @@ with tab_info:
             sec_titles = [t_ for t_, _ in sec]
             picked_sec = st.multiselect("추가할 섹션 카드 (1~2장만 고르면 충분해요)", sec_titles, max_selections=2,
                                         key="pick_sec_cards")
+            sec_photos = st.session_state.setdefault("sec_photos", {})
+            if picked_sec:
+                sp_all = st.session_state.get("sec_prompts", {})
+                if st.button("🎨 섹션 카드용 이미지 프롬프트 만들기", key="mk_sec_prompts",
+                             help="섹션 내용에 어울리는 사진 프롬프트를 영어로 만들어요. 사진을 넣으면 카드 위쪽에 들어가요."):
+                    with st.spinner("섹션마다 어울리는 사진을 구상하는 중..."):
+                        sp_all = section_image_prompts([x for x in sec if x[0] in picked_sec], pkw)
+                    st.session_state["sec_prompts"] = {**st.session_state.get("sec_prompts", {}), **sp_all}
+                for j_, t_ in enumerate(picked_sec):
+                    with st.container(border=True):
+                        st.markdown(f"**📌 {t_}** 카드 사진")
+                        pc1, pc2 = st.columns([2.2, 1])
+                        with pc1:
+                            prm = sp_all.get(t_)
+                            if prm:
+                                st.code(prm + IMAGE_NEG, language=None, wrap_lines=True)
+                            else:
+                                st.caption("위 버튼으로 프롬프트를 만들거나, 바로 사진을 올려도 돼요.")
+                            up_ = st.file_uploader("이 카드에 넣을 사진", type=["jpg", "jpeg", "png", "webp"],
+                                                   key=f"sec_up_{j_}_{safe_name(t_)}", label_visibility="collapsed")
+                            if up_:
+                                sec_photos[t_] = up_.getvalue()
+                        with pc2:
+                            if st.button("🎨 사진 생성", key=f"sec_gen_{j_}", width="stretch", disabled=not prm):
+                                with st.spinner("만드는 중..."):
+                                    img_bytes, msg = generate_ai_image(prm, img_key, img_model)
+                                if img_bytes:
+                                    sec_photos[t_] = img_bytes
+                                    st.rerun()
+                                else:
+                                    st.info(msg)
+                            if sec_photos.get(t_) and st.button("사진 빼기", key=f"sec_clr_{j_}", width="stretch"):
+                                sec_photos.pop(t_, None)
+                                st.rerun()
             cards = []
             if thumb_png:
                 cards.append(("대표 썸네일", thumb_png))
@@ -2706,7 +2918,7 @@ with tab_info:
                 cards.append(("한눈에 요약", make_card("한눈에 보는 핵심 요약", card_lines or ["[요약카드 내용 없음]"], footer)))
                 for t_, lines_ in sec:
                     if t_ in picked_sec:
-                        cards.append((t_, make_card(t_, lines_, footer)))
+                        cards.append((t_, make_card(t_, lines_, footer, photo=sec_photos.get(t_))))
             except Exception as e:
                 st.caption(f"카드를 만들지 못했어요: {e}")
             moods = st.session_state.get("mood_imgs", {})
