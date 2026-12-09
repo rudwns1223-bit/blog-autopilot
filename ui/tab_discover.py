@@ -4,15 +4,15 @@ ui/tab_discover.py — 🔥 1. 주제 발굴
 """
 import re
 import time
-from datetime import date
+from datetime import date, datetime
 
 import pandas as pd
 import requests
 import streamlit as st
 
-from config import CATEGORY_SEEDS, FOOD_SEASON_SEEDS
-from domain.analyzer import (VACANCY_EMPTY, VACANCY_MID, already_written, score_row, used_keywords, vacancy_label,
-                             vacancy_stats)
+from config import CATEGORY_SEEDS
+from domain.analyzer import (VACANCY_EMPTY, VACANCY_MID, already_written, build_seeds, score_row, season_words,
+                             split_region, used_keywords, vacancy_label, vacancy_stats)
 from domain.demo import DEMO_TRENDS, demo_keywords
 from domain.writer import suggest_seeds
 from services.naver_api import blog_stats_parallel, datalab_growth, google_trends_kr, searchad_related
@@ -21,6 +21,14 @@ from ui.components import badge_row, kpi_card
 
 class EmptyResult(Exception):
     pass
+
+
+def _title_hit(title: str, kw: str) -> str:
+    t, k = (title or "").replace(" ", ""), kw.replace(" ", "")
+    if k and k in t:
+        return "✅"
+    toks = [x for x in kw.split() if len(x) >= 2]
+    return "△" if toks and all(x in t for x in toks) else ""
 
 
 def render(cfg):
@@ -33,23 +41,24 @@ def render(cfg):
         month = st.selectbox("시즌(월)", list(range(1, 13)), index=date.today().month - 1,
                              format_func=lambda m: f"{m}월")
     with c2:
-        region = st.text_input("지역 (선택)", placeholder="예: 성수, 공릉역, 일산",
-                               help="동네·역 이름만 적으세요. '돈까스' 같은 메뉴는 오른쪽 시드 키워드에 넣어요.")
-        if len(region.split()) > 1:
-            st.caption("⚠️ 지역에는 동네 이름만 적어주세요. 메뉴는 오른쪽 시드 키워드 칸에 넣어야 키워드가 자연스럽게 조합돼요.")
+        region = st.text_input("지역 (선택)", placeholder="예: 성수, 공릉역, 공릉 배달",
+                               help="동네·역 이름. '공릉 배달'처럼 상황 단어를 붙이면 지역과 나눠서 조합해요.")
+        r_place, r_mod, r_core = split_region(region)
+        if r_mod:
+            st.caption(f"📍 지역 **{r_place}** + 상황 **{r_mod}**로 나눠서 조합해요. "
+                       f"'{r_core}'이 들어간 키워드는 전부 찾아요.")
         min_vol = st.number_input("최소 월간 검색량", 0, 1_000_000, 1000, step=500)
     with c3:
         sig = (category, month, region)
         if st.session_state.get("seed_sig") != sig:
             st.session_state["seed_sig"] = sig
             st.session_state.pop("seed_override", None)
-        base = FOOD_SEASON_SEEDS[month] if category == "맛집·카페" else CATEGORY_SEEDS[category]
-        default_seeds = [f"{region} {s}" if region and category == "맛집·카페" else s for s in base]
-        if region and category == "맛집·카페":
-            default_seeds = [f"{region} 맛집", f"{region} 카페"] + default_seeds[:4]
-        seed_text = st.text_area("시드 키워드 (쉼표로 구분, 최대 15개)",
+        default_seeds = build_seeds(category, month, region)
+        seed_text = st.text_area("시드 키워드 (쉼표로 구분, 최대 15개 · 자유롭게 고쳐도 돼요)",
                                  ", ".join(st.session_state.get("seed_override", default_seeds)),
-                                 height=100)
+                                 height=100,
+                                 help="시드는 출발점이에요. 검색광고 API가 시드마다 실제로 검색되는 연관 키워드를 수십~수백 개씩 찾아와요. "
+                                      "아무도 안 치는 긴 조합보다 '공릉 맛집'처럼 짧고 많이 치는 말이 더 많이 찾아요.")
     seeds = [s.strip() for s in seed_text.split(",") if s.strip()][:15]
 
     b1, b2, b3 = st.columns([1, 1, 2])
@@ -88,8 +97,8 @@ def render(cfg):
                            "포장", "배달", "근처", "주변", "데이트", "모임", "디저트", "브런치"}
                 core = {t for s_ in seeds for t in re.split(r"\s+", s_) if len(t) >= 2 and t not in GENERIC}
                 reg = region.replace(" ", "")
-                # '공릉역' → '공릉' 으로 줄여서 공릉동맛집·공릉맛집도 함께 잡아요
-                reg_core = re.sub(r"(역|동|구|시)$", "", reg) if len(reg) > 2 else reg
+                # '공릉역'·'공릉배달' → '공릉' 으로 줄여서 공릉동맛집·공릉역돈까스·공릉배달도 함께 잡아요
+                reg_core = split_region(region)[2]
                 def _keep(k):
                     k2 = k.replace(" ", "")
                     if reg and category == "맛집·카페":
@@ -112,11 +121,12 @@ def render(cfg):
                                   "(예: 공릉역 돈까스 → 공릉역 맛집, 공릉동 맛집, 노원 돈까스).")
 
             prog.progress(35, "블로그 문서수 확인 중...")
-            docs, growth, dates = [], {}, [[] for _ in range(len(df))]
+            docs, growth, dates, titles = [], {}, [[] for _ in range(len(df))], [[] for _ in range(len(df))]
             if demo:
                 docs = df.get("_docs", pd.Series([None] * len(df))).tolist()
                 growth = dict(zip(df["키워드"], df.get("_growth", [None] * len(df))))
                 dates = df.get("_dates", pd.Series([[]] * len(df))).tolist()
+                titles = df.get("_titles", pd.Series([[]] * len(df))).tolist()
             elif has_naver:
                 # 최대 40개 키워드를 동시에 5개씩 조회 (예전보다 약 4~5배 빨라요)
                 def _tick(done_n, total_n, kw_):
@@ -125,6 +135,7 @@ def render(cfg):
                                                      on_progress=_tick)
                 docs = [(stats.get(k) or {}).get("total") if stats.get(k) else None for k in df["키워드"]]
                 dates = [(stats.get(k) or {}).get("dates", []) for k in df["키워드"]]
+                titles = [(stats.get(k) or {}).get("titles", []) for k in df["키워드"]]
                 if doc_err is not None:
                     code = getattr(getattr(doc_err, "response", None), "status_code", "")
                     st.error(f"블로그 문서수를 못 가져왔어요 ({code}). 사이드바 '🔑 네이버 검색·데이터랩'에서 "
@@ -146,7 +157,14 @@ def render(cfg):
             df["등급"] = [s[1] for s in scored]
             df["경쟁비율"] = [s[2] for s in scored]
             # 빈집 분석: 상위 10개 글이 얼마나 오래됐는지 → 새 글이 치고 들어갈 자리
-            vac = [vacancy_stats(d_ if isinstance(d_, list) else []) for d_ in dates]
+            vac = [vacancy_stats(d_ if isinstance(d_, list) else [], t_ if isinstance(t_, list) else [], k_)
+                   for d_, t_, k_ in zip(dates, titles, df["키워드"])]
+            df["제목일치"] = [v["제목일치"] for v in vac]
+            st.session_state["kw_evidence"] = {
+                k_: list(zip(d_ if isinstance(d_, list) else [], t_ if isinstance(t_, list) else []))
+                for k_, d_, t_ in zip(df["키워드"], dates, titles)}
+            sw = season_words(month)
+            df["시즌"] = df["키워드"].apply(lambda k_: "🎄" if any(w.replace(" ", "") in k_.replace(" ", "") for w in sw) else "")
             df["평균경과일"] = [v["평균경과일"] for v in vac]
             df["노후비율"] = [v["노후비율"] for v in vac]
             df["빈집점수"] = [v["빈집점수"] for v in vac]
@@ -208,12 +226,13 @@ def render(cfg):
         st.subheader("📊 전체 키워드")
         st.caption("경쟁비율 = 블로그 문서수 ÷ 월간 검색량 (1 미만이면 검색 대비 글이 부족한 '블루오션') · "
                    "상승률 = 최근 7일 ÷ 이전 4주 검색 추이 (1.2 이상이면 뜨는 중) · "
-                   "빈집 점수 = 상위 10개 글의 평균 경과일(4개월이면 만점) + 3·6개월 넘은 글 비율 (55 이상 '빈집', 25 이상 '보통')")
+                   "빈집 점수 = 상위 10개 글 중 제목에 이 키워드가 없는 비율(40) + 평균 경과일(35) + 3개월 넘은 글 비율(25) · "
+                   "50 이상 '빈집': 상위 글이 이 키워드를 제대로 노리지 않았거나 오래돼서 새 글이 들어가기 쉬워요 · 🎄 = 이번 달 시즌 키워드")
         used = used_keywords(cfg.blog_id)
         df = df.copy()
         df["이미 씀"] = df["키워드"].apply(lambda k: ("✔ " + already_written(k, used)[:24]) if already_written(k, used) else "")
-        show = ["등급", "점수", "키워드", "이미 씀", "월간검색량", "모바일", "블로그문서수", "경쟁비율", "상승률",
-                "빈집", "빈집점수", "평균경과일", "노후비율", "광고경쟁도"]
+        show = ["등급", "점수", "키워드", "시즌", "이미 씀", "월간검색량", "블로그문서수", "경쟁비율", "빈집", "빈집점수",
+                "제목일치", "평균경과일", "상승률", "노후비율", "모바일", "광고경쟁도"]
         show = [c for c in show if c in df.columns]
         if (df["이미 씀"] != "").any():
             st.caption("✔ 이미 씀 = 보관함이나 내 블로그 최근 글에 같은 키워드가 있어요. 같은 키워드로 또 쓰면 내 글끼리 순위를 나눠 가져요.")
@@ -232,6 +251,26 @@ def render(cfg):
         st.download_button("⬇️ 키워드 표 CSV 저장", df[show].to_csv(index=False).encode("utf-8-sig"),
                            f"keywords_{date.today()}.csv", "text/csv")
 
+        ev = st.session_state.get("kw_evidence") or {}
+        if ev and has_vac:
+            with st.expander("🔎 빈집 근거 보기 — 이 키워드 상위 10개 글", expanded=False):
+                pick_ev = st.selectbox("키워드", df["키워드"].tolist(), key="ev_kw", label_visibility="collapsed")
+                rows_ev = []
+                for d_, t_ in ev.get(pick_ev, []):
+                    try:
+                        age = (date.today() - datetime.strptime(str(d_)[:8], "%Y%m%d").date()).days
+                    except ValueError:
+                        age = None
+                    m_ = _title_hit(t_, pick_ev)
+                    rows_ev.append({"작성일": f"{str(d_)[:4]}-{str(d_)[4:6]}-{str(d_)[6:8]}" if d_ else "-",
+                                    "경과일": age, "제목": t_, "키워드 포함": m_})
+                if rows_ev:
+                    st.dataframe(pd.DataFrame(rows_ev), hide_index=True, width="stretch",
+                                 column_config={"경과일": st.column_config.NumberColumn(format="%d일")})
+                    st.caption("✅ = 제목에 키워드가 그대로 · △ = 단어만 흩어져 있음 · 빈칸 = 이 키워드를 노린 글이 아님. "
+                               "✅가 적을수록, 경과일이 길수록 새 글이 치고 들어갈 자리가 있어요.")
+                else:
+                    st.caption("이 키워드는 상위 글 정보를 못 가져왔어요.")
         st.divider()
         pick_col, sub_col = st.columns([1, 1])
         with pick_col:
