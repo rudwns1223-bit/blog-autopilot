@@ -11,12 +11,12 @@ import json
 import streamlit as st
 
 from config import C, Settings, get_cfg
-from domain.analyzer import (group_fact_blocks, insert_related_block, quality_check, readiness, related_posts,
-                             unverified_number_lines)
-from domain.parser import body_to_html, photo_order, strip_cites
+from domain.analyzer import (MOBILE_TITLE_CUT, group_fact_blocks, insert_related_block, mobile_readability,
+                             quality_check, readiness, related_posts, title_ctr, unverified_number_lines)
+from domain.parser import body_to_html, photo_order, strip_cites, strip_photo_marks
 from domain.prompts import DEFAULT_STYLE_GUIDE, fix_instructions
 from domain.writer import auto_verify, polish_post, write_post
-from services.media import HEIF_OK, NAVER_WIDTH, font_status, is_heic, photos_zip, safe_name
+from services.media import HEIF_OK, NAVER_WIDTH, font_status, is_heic, photos_zip, safe_name, thumb_data_uri
 from services.naver_api import my_recent_posts
 from services.storage import autosave_draft, load_data, load_profile, new_post_record, save_data
 
@@ -108,30 +108,47 @@ def embed_html(code: str, height: int):
         components.html(code, height=height)
 
 
-def rich_copy_button(html_body: str, plain: str, key: str):
-    """서식째 클립보드 복사 버튼 (+ 실패하면 미리보기를 드래그해서 복사)"""
+def _clip_button(payload: dict, label: str, done_msg: str, fail_msg: str, primary: bool = True, height: int = 80):
+    """클립보드 복사 버튼 공통 (text/html이 있으면 서식째, 없으면 글자만)"""
     # <, >, & 를 유니코드 표기로 바꿔서 원고 속 글자가 <script>를 끊지 못하게 해요
-    payload = (json.dumps({"html": html_body, "text": plain}, ensure_ascii=False)
-               .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+    js = (json.dumps(payload, ensure_ascii=False)
+          .replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+    bg, fg, bd = (C["accent"], "#fff", C["accent"]) if primary else (C["surface"], C["ink"], C["line"])
     embed_html(f"""
 <div style="font-family:Pretendard,sans-serif;">
-<button id="b" style="width:100%;padding:12px;border-radius:12px;border:1px solid {C['accent']};
- background:{C['accent']};color:#fff;font-weight:700;font-size:15px;cursor:pointer;">📋 서식째 복사하기 (스마트에디터용)</button>
+<button id="b" style="width:100%;padding:11px;border-radius:12px;border:1px solid {bd};
+ background:{bg};color:{fg};font-weight:700;font-size:15px;cursor:pointer;">{html.escape(label)}</button>
 <div id="m" style="text-align:center;font-size:13px;color:{C['muted']};margin-top:6px;"></div></div>
 <script>
-const d = {payload};
+const d = {js};
 document.getElementById('b').onclick = async () => {{
   const m = document.getElementById('m');
   try {{
-    await navigator.clipboard.write([new ClipboardItem({{
-      'text/html': new Blob([d.html], {{type:'text/html'}}),
-      'text/plain': new Blob([d.text], {{type:'text/plain'}}) }})]);
-    m.textContent = '복사 완료! 스마트에디터 본문에 Ctrl+V 하세요 ✨';
+    if (d.html) {{
+      await navigator.clipboard.write([new ClipboardItem({{
+        'text/html': new Blob([d.html], {{type:'text/html'}}),
+        'text/plain': new Blob([d.text], {{type:'text/plain'}}) }})]);
+    }} else {{
+      await navigator.clipboard.writeText(d.text);
+    }}
+    m.textContent = {json.dumps(done_msg, ensure_ascii=False)};
   }} catch (e) {{
-    m.textContent = '이 브라우저에서는 막혔어요. 아래 미리보기를 드래그해서 복사하세요.';
+    m.textContent = {json.dumps(fail_msg, ensure_ascii=False)};
   }}
 }};
-</script>""", height=80)
+</script>""", height=height)
+
+
+def rich_copy_button(html_body: str, plain: str, key: str, label: str = "📋 서식째 복사하기 (스마트에디터용)"):
+    """서식째 클립보드 복사 버튼 (+ 실패하면 미리보기를 드래그해서 복사)"""
+    _clip_button({"html": html_body, "text": plain}, label, "복사 완료! 스마트에디터 본문에 Ctrl+V 하세요 ✨",
+                 "이 브라우저에서는 막혔어요. 아래 미리보기를 드래그해서 복사하세요.")
+
+
+def copy_text_button(text: str, label: str, key: str = None):
+    """글자만 복사하는 작은 버튼 (해시태그 등)"""
+    _clip_button({"text": text}, label, "복사 완료! 에디터 태그 칸에 붙여넣으세요.",
+                 "이 브라우저에서는 막혔어요. 아래 상자에서 직접 복사하세요.", primary=False, height=72)
 
 
 def show_readiness(score: int, items: list):
@@ -281,10 +298,24 @@ def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra:
         zip_bytes, mapping = photos_zip(files, photo_order(post["본문"], [f.name for f in files]),
                                         strip_gps=strip_gps, width=NAVER_WIDTH if resize else 0,
                                         watermark=(wm.strip() if wm_on else ""))
+    # ── 스마트에디터 ONE 복사 옵션 ──
+    f1, f2 = st.columns([1.6, 1])
+    with f1:
+        fmt = st.radio("복사 서식", ["깔끔 서식 (에디터 호환)", "꾸민 서식 (색·소제목)"], horizontal=True, key=f"fmt_{key}",
+                       help="깔끔 서식은 스마트에디터 ONE이 잘 받아들이는 기본 태그(문단·굵게·링크)만 써서 붙여넣어도 서식이 덜 깨져요.")
+    with f2:
+        no_photo = st.checkbox("📷 사진 자리 표시 빼기", key=f"nophoto_{key}",
+                               help="[📷 사진: …] · [🖼️ 이미지: …] 줄을 빼고 복사해요. 사진을 에디터에서 따로 넣을 때 편해요.")
     pub_body = strip_cites(post["본문"])          # 발행용: 출처 번호 제거
-    html_body = body_to_html(pub_body, mapping)
-    rich_copy_button(html_body, pub_body, key=f"copy_{key}")
-    if pub_body != post["본문"]:
+    if no_photo:
+        pub_body = strip_photo_marks(pub_body)
+    html_body = body_to_html(pub_body, mapping, clean=fmt.startswith("깔끔"))
+    rich_copy_button(html_body, pub_body, key=f"copy_{key}",
+                     label="📋 본문 복사하기 (" + ("깔끔 서식" if fmt.startswith("깔끔") else "꾸민 서식")
+                           + (" · 사진 자리 없이" if no_photo else "") + ")")
+    if post.get("해시태그"):
+        copy_text_button(post["해시태그"], "#️⃣ 해시태그 복사", key=f"tag_{key}")
+    if strip_cites(post["본문"]) != post["본문"]:
         st.caption("복사할 때 본문의 출처 번호([3] 같은 것)는 자동으로 빠져요. 출처 목록은 위 '참고한 자료'에 있어요.")
     t2, t3 = st.columns(2) if files else (None, st.container())
     if files:
@@ -310,6 +341,9 @@ def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra:
                 data["posts"].insert(0, rec)
             ok = save_data(data)
             st.toast("보관함에 저장했어요 🗂" if ok else "저장에 실패했어요. 위쪽 안내를 확인하세요.")
+    if st.toggle("📱 모바일 미리보기 (네이버 앱 360px)", key=f"mob_{key}",
+                 help="실제 휴대폰 화면 폭으로 줄바꿈·문단 길이·사진 배치를 확인해요."):
+        mobile_preview(post, kw, files, key)
     with st.expander("👀 서식 미리보기 (복사 버튼이 안 되면 여기를 드래그해서 복사)"):
         st.markdown(f'<div style="background:#fff;border-radius:12px;padding:18px 22px;">{html_body}</div>',
                     unsafe_allow_html=True)
@@ -378,3 +412,101 @@ def related_links_box(slot: str, kw: str):
             post["본문"] = insert_related_block(post["본문"], picks)
             commit_post(slot, post, kw, "함께 보면 좋은 글 추가")
             st.rerun()
+
+
+# ════════════════════════════════════════════════════════════════
+# Phase 3 — 제목 CTR 진단 · 모바일 미리보기
+# ════════════════════════════════════════════════════════════════
+def _badge(text: str, kind: str) -> str:
+    color = {"ok": (C["olive"], "#EEF3E8"), "warn": ("#B4442F", "#F9E4DE"), "info": (C["muted"], C["sand"])}[kind]
+    return (f'<span style="display:inline-block;font-size:.74rem;font-weight:700;color:{color[0]};background:{color[1]};'
+            f'border-radius:999px;padding:2px 9px;margin:0 4px 4px 0;">{html.escape(text)}</span>')
+
+
+def title_panel(titles: list, kw: str, key: str):
+    """제목 후보 5개 + CTR 진단 (모바일 24자 컷라인 · 키워드 앞배치 · 숫자 · 광고성 금칙어)"""
+    st.markdown("#### 제목 후보 · CTR 진단")
+    st.caption(f"네이버 모바일 검색 결과에는 제목 앞 {MOBILE_TITLE_CUT}자 정도만 보여요. 흐린 부분은 잘려서 안 보일 수 있어요.")
+    diags = [title_ctr(t, kw) for t in titles[:5]]
+    best = max(range(len(diags)), key=lambda i: diags[i]["score"]) if diags else -1
+    for i, d in enumerate(diags):
+        t = d["title"]
+        shown = html.escape(t[:MOBILE_TITLE_CUT])
+        rest = html.escape(t[MOBILE_TITLE_CUT:])
+        cut_html = (f'{shown}<span style="color:{C["line"]};border-left:2px dashed {C["accent"]};margin-left:2px;'
+                    f'padding-left:3px;">{rest}</span>' if rest else shown)
+        badges = [
+            _badge("✅ 키워드 앞배치" if d["front"] else ("⚠️ 키워드가 뒤쪽" if d["kw_found"] else "⚠️ 키워드 없음"),
+                   "ok" if d["front"] else "warn"),
+            _badge(f"✂ {d['len']}자 · 잘림" if d["cut"] else f"📏 {d['len']}자 · 다 보임",
+                   "info" if d["in_cut"] or not d["cut"] else "warn"),
+            _badge("🔢 숫자 포함" if d["num"] else "숫자 없음", "ok" if d["num"] else "info"),
+            _badge("⚠️ 광고성: " + ", ".join(d["ads"]) if d["ads"] else "광고성 단어 없음", "warn" if d["ads"] else "ok"),
+        ]
+        crown = " 👑 추천" if i == best and len(diags) > 1 else ""
+        st.markdown(
+            f'<div class="np-card" style="padding:10px 14px;margin-bottom:6px;height:auto;">'
+            f'<div style="display:flex;justify-content:space-between;gap:10px;align-items:baseline;">'
+            f'<div style="font-weight:700;font-size:1rem;color:{C["ink"]};">{cut_html}</div>'
+            f'<div style="font-weight:800;color:{C["accent"]};white-space:nowrap;">{d["score"]}점{crown}</div></div>'
+            f'<div style="margin-top:6px;">{"".join(badges)}</div></div>', unsafe_allow_html=True)
+        st.code(t, language=None)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _phone_html(body_html: str, title: str, blog_id: str, tags: str) -> str:
+    return f"""<!doctype html><html><head><meta charset="utf-8">
+<style>
+ body {{ margin:0; background:transparent; font-family:'Nanum Gothic','Apple SD Gothic Neo',Pretendard,sans-serif; }}
+ .phone {{ width:360px; height:720px; margin:0 auto; border:10px solid #2B2420; border-radius:38px; overflow:hidden;
+          background:#fff; box-shadow:0 10px 30px rgba(59,47,39,.25); display:flex; flex-direction:column; }}
+ .bar {{ height:26px; font-size:12px; display:flex; justify-content:space-between; align-items:center; padding:0 18px;
+        color:#222; flex:none; }}
+ .nav {{ height:44px; border-bottom:1px solid #eee; display:flex; align-items:center; padding:0 14px; font-size:14px;
+        font-weight:700; color:#03C75A; flex:none; }}
+ .scroll {{ overflow-y:auto; flex:1; }}
+ .head {{ padding:18px 16px 12px; border-bottom:1px solid #f0f0f0; }}
+ .head h1 {{ font-size:21px; line-height:1.45; margin:0 0 8px; color:#111; font-weight:800; word-break:keep-all; }}
+ .head .meta {{ font-size:12px; color:#999; }}
+ .content {{ padding:14px 16px 30px; font-size:16px; line-height:1.8; color:#222; word-break:keep-all; overflow-wrap:anywhere; }}
+ .content p {{ margin:0 0 6px !important; font-size:16px !important; }}
+ .content h3 {{ font-size:19px !important; }}
+ .content img {{ max-width:100%; }}
+ .tags {{ padding:0 16px 40px; color:#5a7bbf; font-size:14px; line-height:1.8; word-break:keep-all; }}
+</style></head><body>
+<div class="phone"><div class="bar"><span>9:41</span><span>▮▮▮ ◔</span></div>
+<div class="nav">N blog · {html.escape(blog_id)}</div>
+<div class="scroll"><div class="head"><h1>{html.escape(title)}</h1><div class="meta">{html.escape(blog_id)} · 방금 전</div></div>
+<div class="content">{body_html}</div><div class="tags">{html.escape(tags)}</div></div></div>
+</body></html>"""
+
+
+def mobile_preview(post: dict, kw: str, files=None, key: str = ""):
+    """네이버 블로그 앱 폭(360px) 시뮬레이터 + 모바일 가독성 진단"""
+    cfg = get_cfg()
+    body = strip_cites(post.get("본문", ""))
+    images = {}
+    for f in (files or [])[:30]:
+        uri = thumb_data_uri(f.name, f.getvalue())
+        if uri:
+            images[f.name] = uri
+    titles = post.get("제목목록") or [kw]
+    t_pick = st.selectbox("미리 볼 제목", titles[:5], key=f"mob_title_{key}")
+    r = mobile_readability(body)
+    k1, k2 = st.columns(2)
+    with k1:
+        kpi_card("예상 스크롤 화면 수", f"약 {r['예상 화면 수']}화면", "휴대폰 한 화면 ≈ 17줄 기준", key=f"mob_k1_{key}")
+    with k2:
+        kpi_card("문단 평균 길이", f"{r['평균 줄 수']}줄", "2~4줄이 읽기 편해요", key=f"mob_k2_{key}")
+    embed_html(_phone_html(body_to_html(body, images=images), t_pick, cfg.blog_id or "my blog",
+                           post.get("해시태그", "")), height=760)
+    if r["긴 문단"]:
+        st.warning(f"휴대폰에서 6줄 넘는 문단 {len(r['긴 문단'])}개 — 1~2문장씩 나누면 이탈이 줄어요:\n\n"
+                   + "\n".join(f"- {p[:40]}…" for p in r["긴 문단"][:4]))
+    else:
+        st.success("긴 문단이 없어요. 휴대폰에서 읽기 편한 호흡이에요.")
+    d = title_ctr(t_pick, kw)
+    if d["cut"]:
+        st.caption(f"✂ 이 제목은 {d['len']}자라 모바일 검색 결과에서 '{t_pick[:MOBILE_TITLE_CUT]}…'까지만 보여요.")
+    if files and len(images) < len(files):
+        st.caption(f"사진 {len(files) - len(images)}장은 미리보기에 못 넣었어요 (30장 초과 또는 열 수 없는 형식).")

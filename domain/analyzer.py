@@ -428,3 +428,51 @@ def sponsor_value_by_month(posts: list) -> dict:
         key = f"{d:%Y-%m}"
         out[key] = out.get(key, 0) + v
     return dict(sorted(out.items()))
+
+
+# ════════════════════════════════════════════════════════════════
+# Phase 3 — 제목 CTR 진단 · 모바일 가독성
+# ════════════════════════════════════════════════════════════════
+MOBILE_TITLE_CUT = 24              # 네이버 모바일 검색 결과에서 제목이 보통 잘리는 글자 수 (공백 포함)
+AD_WORDS = ["최고", "최저가", "100%", "무료", "공짜", "대박", "역대급", "완벽", "1위", "강추", "무조건", "충격", "레전드",
+            "필수템", "꼭 보세요", "클릭", "파격", "특가", "할인코드", "광고", "협찬 아님", "!!", "??", "ㅋㅋ"]
+
+
+def title_ctr(title: str, kw: str) -> dict:
+    """모바일 컷라인 · 키워드 앞배치 · 숫자 · 광고성 금칙어 → 점수(100)와 배지 재료"""
+    t = (title or "").strip()
+    n = len(t)
+    t_ns, kw_ns = t.replace(" ", ""), (kw or "").replace(" ", "")
+    pos = t_ns.find(kw_ns) if kw_ns else -1
+    front = 0 <= pos <= 6                                 # 앞 6글자 안에서 시작
+    in_cut = pos >= 0 and len(t[:MOBILE_TITLE_CUT].replace(" ", "")) >= pos + len(kw_ns)
+    has_num = bool(re.search(r"\d", t))
+    ads = [w for w in AD_WORDS if w in t]
+    len_ok = 15 <= n <= MOBILE_TITLE_CUT + 6
+    score = 30 * front + 20 * in_cut + 20 * has_num + 20 * (not ads) + 10 * len_ok
+    return {"title": t, "len": n, "cut": n > MOBILE_TITLE_CUT, "front": front, "in_cut": in_cut, "kw_found": pos >= 0,
+            "num": has_num, "ads": ads, "len_ok": len_ok, "score": score}
+
+
+MOBILE_CHARS_PER_LINE = 19         # 360px 화면(본문 폭 약 328px, 16px 글자) 한 줄 한글 글자 수
+MOBILE_LINES_PER_SCREEN = 17
+
+
+def mobile_readability(body: str) -> dict:
+    """360px 기준 문단 줄 수 · 긴 문단 · 예상 화면 수 · 사진 사이 글 덩어리"""
+    paras, cur = [], []
+    for line in body.splitlines():
+        t = line.strip()
+        if not t or t.startswith(("[📷", "[🖼️", "▶", "◾", "📌", "❓", "☑️", "📍")):
+            if cur:
+                paras.append(" ".join(cur))
+                cur = []
+            continue
+        cur.append(t)
+    if cur:
+        paras.append(" ".join(cur))
+    lines_of = lambda p: max(1, math.ceil(len(p) / MOBILE_CHARS_PER_LINE))
+    total_lines = sum(lines_of(p) for p in paras) + body.count("[📷") * 12 + body.count("[🖼️") * 12   # 사진 1장 ≈ 12줄 높이
+    long_paras = [p for p in paras if lines_of(p) >= 6]
+    return {"문단 수": len(paras), "평균 줄 수": round(sum(lines_of(p) for p in paras) / max(len(paras), 1), 1),
+            "긴 문단": long_paras, "예상 화면 수": max(1, math.ceil(total_lines / MOBILE_LINES_PER_SCREEN))}

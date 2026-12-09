@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import streamlit as st
 
 APP_NAME = "블로그 오토파일럿"
-APP_VERSION = "2.0 (Phase 1)"
+APP_VERSION = "2.0"
 
 
 C = {"bg": "#FAF5EC", "surface": "#FFFDF8", "sand": "#F3EADB", "line": "#E8DCC8", "ink": "#3B2F27",

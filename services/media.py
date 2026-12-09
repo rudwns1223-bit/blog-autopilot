@@ -58,6 +58,24 @@ def _prep_one(name: str, size: int, digest: str, _data: bytes, max_side: int = 1
         return None
 
 
+@st.cache_data(show_spinner=False, max_entries=256)
+def _thumb(name: str, digest: str, _data: bytes, width: int = 720) -> str:
+    from PIL import Image, ImageOps
+    try:
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(_data))).convert("RGB")
+        im.thumbnail((width, width * 3))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=72)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+    except Exception:
+        return ""
+
+
+def thumb_data_uri(name: str, data: bytes) -> str:
+    """모바일 미리보기용 작은 사진 (data URI, 같은 사진은 캐시)"""
+    return _thumb(name, file_digest(data), data)
+
+
 def file_digest(data: bytes) -> str:
     return hashlib.md5(data).hexdigest()
 

@@ -17,7 +17,7 @@ from services.llm import generate_ai_image
 from services.media import cards_zip, make_card, make_magazine_thumbnail, safe_name
 from services.naver_api import naver_sources
 from ui.components import (autosave_note, commit_post, current_style, finishing_tools, font_notice,
-                           related_links_box, score_up_tools, show_meta, show_polish_button, show_post)
+                           related_links_box, score_up_tools, show_meta, show_polish_button, show_post, title_panel)
 
 
 def render(cfg):
@@ -145,9 +145,7 @@ def render(cfg):
                             except Exception as e:
                                 st.error(f"다시 쓰기 실패: {e}")
 
-            st.markdown("#### 제목 후보")
-            for t in ipost["제목목록"][:5]:
-                st.code(t, language=None)
+            title_panel(ipost["제목목록"], pkw, "info")
             st.markdown("#### 본문")
             st.caption("복사 → 스마트에디터에 붙여넣기 → [✍️] 빈칸 확인 → [🖼️] 자리에 아래 이미지 카드 넣기 → [1] 같은 번호는 지우기")
             st.code(ipost["본문"], language=None, wrap_lines=True)

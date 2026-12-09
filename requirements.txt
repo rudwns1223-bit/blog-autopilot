@@ -1,6 +1,6 @@
 streamlit>=1.60
-requests
-pandas
-pillow
+requests>=2.31
+pandas>=2.0
+pillow>=10.1
 streamlit-shadcn-ui>=1.1
-pillow-heif
+pillow-heif>=0.18

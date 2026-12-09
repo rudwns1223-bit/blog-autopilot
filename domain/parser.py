@@ -129,14 +129,26 @@ def strip_cites(text: str) -> str:
     return CITE_RE.sub("", text)
 
 
-def body_to_html(body: str, mapping: dict = None) -> str:
-    """원고 텍스트 → 스마트에디터에 붙여넣기 좋은 서식 HTML"""
+def strip_photo_marks(body: str) -> str:
+    """[📷 사진: …] · [🖼️ 이미지: …] · [📷 추가 사진 후보] 줄 빼기 (사진은 에디터에서 따로 넣을 때)"""
+    out = [l for l in body.splitlines() if not l.strip().startswith(("[📷", "[🖼️"))]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def body_to_html(body: str, mapping: dict = None, clean: bool = False, images: dict = None) -> str:
+    """원고 텍스트 → 스마트에디터에 붙여넣기 좋은 HTML
+    clean=True  : 스마트에디터 ONE 호환 태그만(p·b·br·a), 색·여백 스타일 없이 → 붙여넣은 뒤 에디터 서식이 깨지지 않아요
+    images      : {원래 파일명: 이미지 주소(data URI)} → 사진 자리에 실제 사진 (모바일 미리보기용)"""
     mapping = mapping or {}
+    images = images or {}
     ink, accent, muted = C["ink"], C["accent"], C["muted"]
     out, in_list = [], False
 
     def inline(t: str) -> str:
         t = html.escape(t)
+        if clean:
+            t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+            return re.sub(r"(https?://[^\s<\"']+)", r'<a href="\1">\1</a>', t)
         t = re.sub(r"\[✍️([^\]]*)\]", r'<span style="background:#FFF1B8;padding:1px 4px;border-radius:4px;">✍️\1</span>', t)
         t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
         t = re.sub(r"(https?://[^\s<\"']+)", rf'<a href="\1" style="color:{accent};">\1</a>', t)   # 링크는 눌리게
@@ -148,42 +160,64 @@ def body_to_html(body: str, mapping: dict = None) -> str:
             out.append("</ul>")
             in_list = False
 
+    def para(text_html: str, style: str = ""):
+        out.append(f"<p>{text_html}</p>" if clean or not style else f'<p style="{style}">{text_html}</p>')
+
     for raw in body.splitlines():
         line = raw.strip()
         if not line:
             close_list()
+            if clean:
+                out.append("<p><br></p>")                     # 에디터에서 문단 사이 빈 줄
             continue
         m = PHOTO_RE.fullmatch(line)
         if m:
             close_list()
             fname, _, desc = m.group(1).partition(" - ")
-            label = mapping.get(fname.strip(), fname.strip())
-            out.append(f'<p style="text-align:center;color:{muted};font-size:13px;border:1px dashed #E8DCC8;'
-                       f'padding:14px;border-radius:8px;">📷 {html.escape(label)}<br>{html.escape(desc.strip())}</p>')
+            fname = fname.strip()
+            label = mapping.get(fname, fname)
+            if images.get(fname):
+                out.append(f'<figure style="margin:14px 0;"><img src="{images[fname]}" style="width:100%;border-radius:4px;">'
+                           f'<figcaption style="text-align:center;color:{muted};font-size:12px;margin-top:4px;">'
+                           f'{html.escape(desc.strip() or label)}</figcaption></figure>')
+            elif clean:
+                para(f"[📷 {html.escape(label)}{(' - ' + html.escape(desc.strip())) if desc.strip() else ''}]")
+            else:
+                out.append(f'<p style="text-align:center;color:{muted};font-size:13px;border:1px dashed #E8DCC8;'
+                           f'padding:14px;border-radius:8px;">📷 {html.escape(label)}<br>{html.escape(desc.strip())}</p>')
             continue
         if line.startswith("[📷 추가 사진 후보") or line.startswith("[🖼️"):
             close_list()
-            out.append(f'<p style="color:{muted};font-size:13px;">{html.escape(line)}</p>')
+            para(html.escape(line), f"color:{muted};font-size:13px;")
             continue
         if line.startswith("▶"):
             close_list()
-            out.append(f'<h3 style="font-size:20px;font-weight:700;color:{ink};margin:28px 0 10px;'
-                       f'border-left:4px solid {accent};padding-left:10px;">{inline(line.lstrip("▶ ").strip())}</h3>')
+            title = inline(line.lstrip("▶ ").strip())
+            if clean:
+                para(f"<b>▶ {title}</b>")
+            else:
+                out.append(f'<h3 style="font-size:20px;font-weight:700;color:{ink};margin:28px 0 10px;'
+                           f'border-left:4px solid {accent};padding-left:10px;">{title}</h3>')
             continue
         if line.startswith(("📌", "❓", "☑️", "📍")):
             close_list()
-            out.append(f'<p style="font-size:17px;font-weight:700;color:{accent};margin:22px 0 6px;">{inline(line)}</p>')
+            para(f"<b>{inline(line)}</b>" if clean else inline(line), f"font-size:17px;font-weight:700;color:{accent};margin:22px 0 6px;")
             continue
         if line.startswith(("Q.", "Q ")):
             close_list()
-            out.append(f'<p style="font-weight:700;margin:12px 0 2px;">{inline(line)}</p>')
+            para(f"<b>{inline(line)}</b>" if clean else inline(line), "font-weight:700;margin:12px 0 2px;")
             continue
         if line.startswith("◾"):
             close_list()
-            out.append(f'<p style="font-size:17px;font-weight:700;color:{ink};margin:18px 0 4px;">'
-                       f'◾ {inline(line.lstrip("◾ ").replace("**", ""))}</p>')
+            name = inline(line.lstrip("◾ ").replace("**", ""))
+            para(f"<b>◾ {name}</b>" if clean else f"◾ {name}", f"font-size:17px;font-weight:700;color:{ink};margin:18px 0 4px;")
             continue
         if line.startswith(("· ", "- ", "• ", "☑", "✔")) or re.match(r"^\d+\.\s", line):
+            if clean:                                          # 에디터 목록 서식 대신 '· ' 줄로 (붙여넣기 호환성)
+                bullet = re.match(r"^(\d+\.\s|[·\-•☑✔]\s?)", line).group(1).strip()
+                item = line[len(re.match(r"^(\d+\.\s|[·\-•☑✔]\s?)", line).group(1)):].strip()
+                para(f"{html.escape(bullet if bullet[0].isdigit() or bullet in ('☑', '✔') else '·')} {inline(item)}")
+                continue
             if not in_list:
                 out.append('<ul style="margin:4px 0 4px 18px;">')
                 in_list = True
@@ -192,9 +226,12 @@ def body_to_html(body: str, mapping: dict = None) -> str:
             continue
         if line.startswith("|"):
             close_list()
-            out.append(f'<p style="font-family:monospace;font-size:13px;">{html.escape(line)}</p>')
+            para(html.escape(line), "font-family:monospace;font-size:13px;")
             continue
         close_list()
-        out.append(f'<p style="font-size:16px;line-height:1.9;color:{ink};margin:6px 0;">{inline(line)}</p>')
+        para(inline(line), f"font-size:16px;line-height:1.9;color:{ink};margin:6px 0;")
     close_list()
-    return "\n".join(out)
+    html_out = "\n".join(out)
+    if clean:
+        html_out = re.sub(r"(<p><br></p>\n?){2,}", "<p><br></p>\n", html_out)
+    return html_out

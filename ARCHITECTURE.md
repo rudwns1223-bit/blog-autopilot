@@ -1,4 +1,4 @@
-# 블로그 오토파일럿 2.0 — 설계안 (Phase 2까지 반영)
+# 블로그 오토파일럿 2.0 — 설계안 (Phase 1~3 완료)
 
 ## 1. 폴더 구조
 
@@ -72,10 +72,10 @@ blog-autopilot/
 | 내부 링크 추천 | 지역·메뉴 토큰(공릉역→공릉 포함) 매칭으로 내 과거 글 2~3개 추천(같은 키워드 글은 제외) → 본문 하단 `▶ 함께 보면 좋은 글` 삽입/교체, 복사 HTML에서 링크 클릭 가능 | domain/analyzer.py `related_posts` `insert_related_block`, ui/components.py `related_links_box`, domain/parser.py |
 | 체험단 CRM | 레코드 필드 `agency·visit_due·post_due·benefit_value`, 상태 '방문 예정' 추가, 보관함 '체험단 일정 등록' 폼·D-Day 배너(7일 이내·지난 것)·월별 제공 가치 KPI·막대그래프, 방문 후기 탭에서 일정과 연결해 저장하면 그 레코드에 원고가 채워짐, 가이드 분석이 일정·제공가치까지 추출, 캘린더에 🎁 마감 표시 | services/storage.py `new_sponsor_record`, domain/analyzer.py `sponsor_deadlines` `sponsor_value_by_month`, ui/tab_archive.py, ui/tab_review.py |
 
-### Phase 3 — 상용급 UX·에디터 (예정)
-| 기능 | 주요 변경 |
-|---|---|
-| 360px 모바일 미리보기 | `ui/components.mobile_preview()` 네이버 앱 폭 시뮬레이터 |
-| 제목 CTR 진단 | 24자 컷라인, 키워드 앞배치, 숫자 포함, 광고성 금칙어 배지 |
-| 스마트에디터 복사 옵션 | 깔끔 서식 / 사진 자리 제거 / 해시태그 원클릭 |
-| 배포 패키지 | requirements·packages 최종 정리, 설치 가이드 갱신 |
+### Phase 3 — 상용급 UX·에디터 (완료)
+| 기능 | 변경 내용 | 파일 |
+|---|---|---|
+| 360px 모바일 미리보기 | 발행 도구의 토글 → 네이버 앱 폭 휴대폰 프레임(상태바·블로그 헤더·제목·본문·태그), 올린 사진을 실제 위치에 썸네일로 배치, 예상 스크롤 화면 수·문단 평균 줄 수·6줄 넘는 긴 문단 경고, 고른 제목의 모바일 잘림 안내 | ui/components.py `mobile_preview`, domain/analyzer.py `mobile_readability`, services/media.py `thumb_data_uri` |
+| 제목 CTR 진단 | 제목 후보마다 24자 컷라인(뒤쪽 흐리게), 키워드 앞배치, 숫자 포함, 광고성 금칙어 배지 + 100점 점수 + 👑 추천. 제목 프롬프트도 '키워드로 시작·핵심은 앞 24자·20~30자'로 맞춤 | domain/analyzer.py `title_ctr`, ui/components.py `title_panel`, domain/prompts.py |
+| 스마트에디터 ONE 복사 옵션 | ① 깔끔 서식(p·b·br·a만, 기본값) / 꾸민 서식 ② 사진 자리 표시 빼고 복사 ③ #️⃣ 해시태그 원클릭 복사. 복사 HTML의 링크는 클릭 가능 | domain/parser.py `body_to_html(clean=…)` `strip_photo_marks`, ui/components.py `copy_text_button` |
+| 배포 패키지 | requirements.txt 최소 버전 지정(pillow-heif 포함), packages.txt(fonts-nanum), README.md 배포·키·문제 해결 안내, 운영 가이드 탭 갱신 | requirements.txt, packages.txt, README.md, ui/tab_guide.py |

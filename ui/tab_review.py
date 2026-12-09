@@ -18,7 +18,7 @@ from services.media import HEIF_OK, PHOTO_TYPES, is_heic, prepare_images, sort_b
 from services.naver_api import blog_search, naver_local
 from services.storage import load_data
 from ui.components import (autosave_note, commit_post, current_style, finishing_tools, related_links_box,
-                           score_up_tools, show_meta, show_polish_button, show_post)
+                           score_up_tools, show_meta, show_polish_button, show_post, title_panel)
 
 
 def _competitors(kw: str, cfg, fetch: bool = False) -> list:
@@ -377,9 +377,7 @@ def render(cfg):
                             except Exception as e:
                                 st.error(f"다시 쓰기 실패: {e}")
 
-            st.markdown("#### 제목 후보")
-            for t in post["제목목록"][:5]:
-                st.code(t, language=None)
+            title_panel(post["제목목록"], pkw, "review")
             st.markdown("#### 본문")
             st.caption("복사 → 스마트에디터에 붙여넣기 → [📷 사진: 파일명] 자리에 그 사진 넣기 → [✍️] 빈칸 채우기")
             st.code(post["본문"], language=None, wrap_lines=True)
