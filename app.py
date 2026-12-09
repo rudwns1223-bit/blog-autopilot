@@ -191,6 +191,7 @@ AI_TONE_PATTERNS = [
     "마무리하며", "도움이 되셨길", "도움이 되었으면", "것이 중요합니다", "다양한", "완벽한",
     "최고의 선택", "놓치지 마세요", "에 대해 이야기", "이번 포스팅에서는", "오늘은 .{1,20}에 대해",
     "만족스러운 경험", "잊지 못할", "특별한 경험", "강력 추천합니다",
+    "이야기꽃", "온기가 채워", "묵직한 존재감", "중복으로 먹일", "포근한 성탄", "행복한 연말 만드",
     "코끝을 강타", "입안이 리셋", "감탄했답니다", "준비돼 있답니다", "보상해 주었답니다",
     "풍미가 폭발", "입안 가득 퍼지", "환상적인", "황홀한", "미각을 자극", "오감을 만족",
 ]
@@ -301,14 +302,18 @@ def blog_search(query: str, cid: str, csec: str, display: int = 10, kind: str = 
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def naver_sources(query: str, cid: str, csec: str, kind: str = "hub") -> list:
-    """정보성 글 재료: 최신 뉴스 10개 + 블로그 10개 (제목·요약·날짜·링크)"""
+    """정보성 글 재료: 최신 뉴스 10개 + 블로그 10개. 한쪽이 막혀도 나머지는 가져와요."""
     clean = lambda s: html.unescape(re.sub(r"<[^>]+>", "", s or "")).strip()
-    out = []
+    out, errors = [], []
     for src, sort in (("news", "date"), ("blog", "sim")):
-        r = requests.get(NAVER_ENDPOINTS[kind][src],
-                         params={"query": query, "display": 10, "sort": sort},
-                         headers=naver_headers(kind, cid, csec), timeout=10)
-        r.raise_for_status()
+        try:
+            r = requests.get(NAVER_ENDPOINTS[kind][src],
+                             params={"query": query, "display": 10, "sort": sort},
+                             headers=naver_headers(kind, cid, csec), timeout=10)
+            r.raise_for_status()
+        except requests.HTTPError as e:
+            errors.append(f"{'뉴스' if src == 'news' else '블로그'} 검색 {e.response.status_code}")
+            continue
         for it in r.json().get("items", []):
             d = it.get("pubDate") or it.get("postdate") or ""
             if src == "news" and d:
@@ -321,6 +326,10 @@ def naver_sources(query: str, cid: str, csec: str, kind: str = "hub") -> list:
             out.append({"종류": "뉴스" if src == "news" else "블로그", "제목": clean(it.get("title")),
                         "요약": clean(it.get("description")), "날짜": d,
                         "링크": it.get("originallink") or it.get("link", "")})
+    if errors and not out:
+        raise RuntimeError(" / ".join(errors) + " — API HUB Application에 '뉴스 검색'·'블로그 검색'이 추가돼 있는지 확인하세요.")
+    if errors:
+        out.insert(0, {"_warning": " / ".join(errors)})
     return out
 
 
@@ -963,15 +972,18 @@ INFO_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. �
 [구성 — 이 순서를 지킨다]
 1. 오프닝 2~3줄: 왜 이 정리를 했는지 (내 경험 한 줄이 있으면 여기에)
 2. '📌 한눈에 보는 핵심 요약' — 결론 3~5줄 (가격대, 기간, 핵심 팁)과 기준일
-3. 본론: 소제목(▶로 시작) 3~5개. 비교 정리는 마크다운 표 대신 스마트에디터에 붙여넣기 깔끔한 텍스트 리스트로 쓴다:
-   ◾ 이름
-   - 가격: …
-   - 특징: …
-   - 이런 분께: …
-4. '❓ 자주 묻는 질문' — Q. / A. 형식 3~4개 (검색하는 사람이 실제로 궁금해할 질문)
+3. 본론: 소제목(▶로 시작) 3~5개. 소제목 아래 소개 문단은 1~2문장씩 끊는다.
+   비교 정리는 마크다운 표 대신, 모바일에서 계층이 보이게 아래 모양으로 쓴다(매장명은 굵게, 세부 항목은 · 로):
+   ◾ **이름**
+   · 가격: …
+   · 특징: … (1~2문장)
+   · 이런 분께: …
+   (항목 사이에는 빈 줄)
+4. '❓ 자주 묻는 질문' — Q. / A. 형식 3~4개. 출처가 없는 일반 규정(주차, 취소, 환불 등)은 단정하지 말고 '매장마다 달라요'와 확인 방법으로 답한다.
 5. '☑️ 방문·이용 전 체크리스트' — 4~6개
-6. 마무리 2줄
-7. 이미지 자리 [🖼️ 이미지: 무엇] 2~3개 (요약 카드, 비교 정리 캡처)
+6. 마무리 1~2문장. 담백하게. 감성 미사여구(이야기꽃, 온기가 채워지는, 포근한 등) 금지.
+7. 이미지 자리 [🖼️ 이미지: 종류 - 내용] 6~8개. 소제목마다 최소 1개, 글자만 이어지는 구간이 화면 두 번 이상 길어지지 않게.
+   종류는 '요약 카드', '섹션 카드', '공식 이미지 캡처(출처 표기)', '직접 찍은 사진', '체크리스트 카드' 중에서.
 - 본문은 공백 제외 {lo}~{hi}자.
 
 [사실 규칙 — 가장 중요]
@@ -980,12 +992,14 @@ INFO_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. �
 - 확인되지 않은 수치·일정은 지어내지 말고 [✍️ 최신 확인 필요: 무엇]으로 표시한다.
 - [출처 자료]에서 가져온 숫자 뒤에는 [1]처럼 번호를 붙인다.
 - 가격·기간 옆에 '{today} 기준, 바뀔 수 있어요'를 한 번 이상 적는다.
+- 매장·품목마다 바뀔 수 있는 일정(수령일, 마감일)은 단정하지 말고 '앱·공식 채널에서 최종 확인'을 덧붙인다.
 - 출처 문장을 그대로 옮기지 말고 내 말로 요약한다.
 
 [문체]
 - 의미 단위로 1~2문장마다 문단을 나눈다. [말투 가이드]가 있으면 톤과 호흡만 살리고, 가게 정보 블록 같은 방문 후기 전용 구성은 뺀다.
 - '~답니다'는 2번까지만. 번역투·AI 미사여구 금지(알아보겠습니다, 살펴볼까요, 결론적으로, 요약하자면, 마무리하며, 도움이 되셨길, 완벽한, 최고의 선택, 놓치지 마세요, 이번 포스팅에서는).
-- 메인 키워드는 첫 문단에 1번, 본문 전체 4~6번.
+- 메인 키워드는 첫 문단에 1번, 본문 전체 4~6번. 소제목 하나에도 넣는다.
+- 한 글 안에서 톤을 통일한다: 친근한 해요체. '먹일 수 있어요' 같은 속어와 과한 감성체를 섞지 마.
 
 [출력 형식] 아래 구분자를 그대로 쓰고 다른 말은 붙이지 마.
 ===제목===
@@ -1001,7 +1015,9 @@ INFO_PROMPT = """너는 이웃이 많은 한국 네이버 맛집 블로거야. �
 ===해시태그===
 (#으로 시작하는 해시태그 5~8개, 한 줄)
 ===참고자료===
-([출처 자료]에서 실제로 쓴 것만: [번호] 제목 - 뉴스/블로그. 없으면 '없음')"""
+([출처 자료]에서 실제로 쓴 것만: [번호] 제목 - 뉴스/블로그. 없으면 '없음')
+===이미지기획===
+(본문의 [🖼️] 자리마다 한 줄씩: 번호 | 들어갈 소제목 | 종류 | 무엇을 담을지 | 구하는 법)"""
 
 # ── 수동 퇴고: 지어낸 내용·모순·AI 말투 정리 ──
 POLISH_PROMPT = """너는 꼼꼼한 블로그 편집자야. [근거 자료]와 [원고]를 대조해서 발행 가능한 최종본으로 다듬는다.
@@ -1155,6 +1171,54 @@ def make_card(title: str, lines: list, footer: str, thumbnail: bool = False) -> 
     return buf.getvalue()
 
 
+def short(text: str, n: int) -> str:
+    """n글자 안에서 띄어쓰기 기준으로 자르기"""
+    text = text.strip()
+    if len(text) <= n:
+        return text
+    cut = text[:n].rsplit(" ", 1)[0]
+    return (cut if len(cut) >= n // 2 else text[:n]).strip()
+
+
+def section_cards(body: str) -> list:
+    """▶ 소제목마다 [(카드 제목, 핵심 줄 최대 5개)] — 매장명(◾)이나 목록에서 뽑아요"""
+    out, title, lines = [], None, []
+
+    def flush():
+        if title and lines:
+            out.append((title, lines[:5]))
+
+    for raw in body.splitlines():
+        t = raw.strip()
+        if t.startswith("▶"):
+            flush()
+            head = t.lstrip("▶ ").strip()
+            title, lines = (head.split(":")[0] if ":" in head else head)[:22], []
+            continue
+        if t.startswith("☑️"):
+            flush()
+            title, lines = "방문 전 체크리스트", []
+            continue
+        if title is None or not t or t.startswith(("[🖼️", "[📷", "❓", "Q.", "A.")):
+            continue
+        if t.startswith("◾"):
+            name = re.sub(r"\s*\(.*?\)", "", t.lstrip("◾ ").replace("**", "")).strip()
+            lines.append(short(name, 16))
+        elif t.startswith(("· 가격", "- 가격", "· 예약 마감", "- 예약 마감")) and lines and " · " not in lines[-1]:
+            prices = re.findall(r"\d[\d,]*\s?원", t)
+            if prices:
+                vals = sorted(int(re.sub(r"\D", "", p_)) for p_ in prices)
+                lines[-1] += f" · {vals[0]:,}원~" if len(vals) > 1 else f" · {vals[0]:,}원"
+            else:
+                m_ = re.search(r"\d{1,2}월\s?\d{1,2}일", t)
+                if m_:
+                    lines[-1] += f" · {m_.group(0)} 마감"
+        elif re.match(r"^(\d+\.|☑|-|·)\s?", t) and title == "방문 전 체크리스트":
+            lines.append(short(re.sub(r"^(\d+\.|☑|-|·)\s?", "", t), 20))
+    flush()
+    return out[:6]
+
+
 DEMO_SOURCES = [
     {"종류": "뉴스", "제목": "(데모) 대방어 시세 kg당 3만원대…작년보다 올라", "요약": "(데모) 노량진 수산시장 대방어 가격이 kg당 3만~3만5천원 선에서 거래되고 있다.", "날짜": "2026-12-05", "링크": "https://example.com/1"},
     {"종류": "뉴스", "제목": "(데모) 겨울 제철 방어 수요 급증", "요약": "(데모) 12월 들어 방어 소비가 늘며 수산시장 방문객이 증가했다.", "날짜": "2026-12-03", "링크": "https://example.com/2"},
@@ -1209,8 +1273,8 @@ A. [✍️ 최신 확인 필요: 추천 시간대]
 
 def parse_post(text: str) -> dict:
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)  # 추론형 모델 대비
-    parts = {"제목": "", "본문": "", "해시태그": "", "차별화포인트": "", "요약카드": "", "참고자료": "", "수정내역": ""}
-    pattern = r"===\s*(제목|본문|해시태그|차별화포인트|요약카드|참고자료|수정내역)\s*==="
+    parts = {"제목": "", "본문": "", "해시태그": "", "차별화포인트": "", "요약카드": "", "참고자료": "", "수정내역": "", "이미지기획": ""}
+    pattern = r"===\s*(제목|본문|해시태그|차별화포인트|요약카드|참고자료|수정내역|이미지기획)\s*==="
     pieces = re.split(pattern, text)
     for i in range(1, len(pieces) - 1, 2):
         parts[pieces[i]] = pieces[i + 1].strip()
@@ -1315,6 +1379,14 @@ def photos_zip(files, body: str) -> tuple:
     return buf.getvalue(), mapping
 
 
+CITE_RE = re.compile(r"\s?\[\d+(?:\s*,\s*\d+)*\]")
+
+
+def strip_cites(text: str) -> str:
+    """본문 속 출처 번호 [3], [3, 4] 지우기 (발행용)"""
+    return CITE_RE.sub("", text)
+
+
 def body_to_html(body: str, mapping: dict = None) -> str:
     """원고 텍스트 → 스마트에디터에 붙여넣기 좋은 서식 HTML"""
     mapping = mapping or {}
@@ -1363,11 +1435,17 @@ def body_to_html(body: str, mapping: dict = None) -> str:
             close_list()
             out.append(f'<p style="font-weight:700;margin:12px 0 2px;">{inline(line)}</p>')
             continue
-        if line.startswith(("- ", "• ", "◾", "☑", "✔")):
+        if line.startswith("◾"):
+            close_list()
+            out.append(f'<p style="font-size:17px;font-weight:700;color:{ink};margin:18px 0 4px;">'
+                       f'◾ {inline(line.lstrip("◾ ").replace("**", ""))}</p>')
+            continue
+        if line.startswith(("· ", "- ", "• ", "☑", "✔")) or re.match(r"^\d+\.\s", line):
             if not in_list:
                 out.append('<ul style="margin:4px 0 4px 18px;">')
                 in_list = True
-            out.append(f"<li>{inline(line.lstrip('-•◾☑✔ ').strip())}</li>")
+            item = re.sub(r"^(\d+\.\s|[·\-•☑✔]\s?)", "", line).strip()
+            out.append(f"<li style=\"line-height:1.8;\">{inline(item)}</li>")
             continue
         if line.startswith("|"):
             close_list()
@@ -1445,8 +1523,19 @@ def sponsor_checks(body: str, titles: list, rules: dict, photos: int) -> list:
 
 
 # ── 발행 준비도 ──
+def unverified_number_lines(body: str) -> list:
+    """가격·날짜 숫자가 있는데 출처 번호가 없는 줄 (정보성 글 사실 확인용)"""
+    out = []
+    for line in body.splitlines():
+        t = line.strip()
+        if re.search(r"\d[\d,]*\s?(원|만\s?원)|\d{1,2}월\s?\d{1,2}일", t) and not CITE_RE.search(t) \
+                and "확인 필요" not in t and "기준" not in t:
+            out.append(t)
+    return out
+
+
 def readiness(post: dict, kw: str, q: dict, photos_target: int, target_lo: int = 0,
-              recent: list = None, sponsor: list = None) -> tuple:
+              recent: list = None, sponsor: list = None, extra: list = None) -> tuple:
     """100점 만점 점수 + [(통과, 항목, 배점)]"""
     body, titles = post.get("본문", ""), post.get("제목목록", [])
     n_chars, n_photo = q["글자수(공백제외)"], q["사진 표시"] + body.count("[🖼️")
@@ -1470,6 +1559,8 @@ def readiness(post: dict, kw: str, q: dict, photos_target: int, target_lo: int =
     items.append((not dup, "같은 키워드로 쓴 최근 글 없음" + (f" — 겹침: {dup}" if dup else ""), 0))
     for ok, label in sponsor or []:
         items.append((ok, "[체험단] " + label, 0))
+    for ok, label in extra or []:
+        items.append((ok, label, 0))
     score = sum(w for ok, _, w in items if ok)
     if sponsor and not all(ok for ok, _ in sponsor):
         score = min(score, 79)   # 체험단 조건을 못 지키면 발행 불가 수준으로
@@ -1833,10 +1924,22 @@ def show_polish_button(state_key: str, evidence: str, kw: str, images=None):
                 st.error(f"검수 실패: {e}")
 
 
-def show_post(post: dict, kw: str, key: str, photos_target: int = 0, target_lo: int = 0, sponsor: list = None):
+def show_post(post: dict, kw: str, key: str, photos_target: int = 0, target_lo: int = 0, sponsor: list = None,
+              info_mode: bool = False):
     q = quality_check(post["본문"], kw, photos_target)
-    score, items = readiness(post, kw, q, photos_target, target_lo, my_recent_posts(), sponsor)
+    extra, unv = [], []
+    if info_mode:
+        unv = unverified_number_lines(post["본문"])
+        searched = (post.get("_meta") or {}).get("search_used")
+        extra.append((not unv or searched, f"출처 번호 없는 가격·날짜 {len(unv)}줄"
+                      + (" (Google 검색 기반 — 그래도 주요 숫자는 공식 채널 확인)" if searched and unv else "")))
+    score, items = readiness(post, kw, q, photos_target, target_lo, my_recent_posts(), sponsor, extra)
     show_readiness(score, items)
+    if info_mode and unv:
+        with st.expander(f"🔎 발행 전에 공식 채널에서 확인할 숫자 {len(unv)}줄"):
+            st.caption("출처 번호가 없는 가격·날짜예요. AI가 잘못 알고 있을 수 있으니 공식 사이트·앱에서 한 번씩 확인해 주세요.")
+            for i, line in enumerate(unv):
+                st.checkbox(line[:120], key=f"unv_{key}_{i}")
     if q["예전 글과 겹침"]:
         st.error(f"⚠️ 예전 블로그 글과 똑같은 문장 {len(q['예전 글과 겹침'])}개 — 그대로 올리면 네이버가 유사 문서로 볼 수 있어요. "
                  "'검수 및 다듬기'를 누르거나 직접 바꿔주세요:\n\n" + "\n".join(f"- {h}" for h in q["예전 글과 겹침"][:8]))
@@ -1855,8 +1958,11 @@ def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra:
     mapping, zip_bytes = {}, None
     if files:
         zip_bytes, mapping = photos_zip(files, post["본문"])
-    html_body = body_to_html(post["본문"], mapping)
-    rich_copy_button(html_body, post["본문"], key=f"copy_{key}")
+    pub_body = strip_cites(post["본문"])          # 발행용: 출처 번호 제거
+    html_body = body_to_html(pub_body, mapping)
+    rich_copy_button(html_body, pub_body, key=f"copy_{key}")
+    if pub_body != post["본문"]:
+        st.caption("복사할 때 본문의 출처 번호([3] 같은 것)는 자동으로 빠져요. 출처 목록은 위 '참고한 자료'에 있어요.")
     t2, t3 = st.columns(2) if files else (None, st.container())
     if files:
         with t2:
@@ -2153,7 +2259,12 @@ with tab_info:
                 if demo:
                     st.session_state["info_sources"] = DEMO_SOURCES
                 elif has_naver:
-                    st.session_state["info_sources"] = naver_sources(ikw, nv_id, nv_sec, nv_kind)
+                    got = naver_sources(ikw, nv_id, nv_sec, nv_kind)
+                    warn = [g["_warning"] for g in got if "_warning" in g]
+                    if warn:
+                        st.warning(f"일부 자료를 못 가져왔어요 ({warn[0]}). 뉴스가 401이면 NAVER API HUB Application에 "
+                                   "'뉴스 검색'을 추가해 주세요. 블로그 자료로는 계속 쓸 수 있어요.")
+                    st.session_state["info_sources"] = [g for g in got if "_warning" not in g]
                 else:
                     st.warning("네이버 검색 키가 없어서 자료를 모을 수 없어요.")
                 for k in list(st.session_state.keys()):
@@ -2214,7 +2325,7 @@ with tab_info:
         if ipost:
             pkw = st.session_state.get("info_post_kw", ikw)
             show_meta(ipost)
-            show_post(ipost, pkw, "info", 3, ilo)
+            show_post(ipost, pkw, "info", 6, ilo, info_mode=True)
             grounding = (ipost.get("_meta") or {}).get("sources") or []
             show_polish_button("info_post", evidence_all + (
                 "\n\n[Google 검색 출처]\n" + "\n".join(f"- {g['title']} {g['uri']}" for g in grounding)
@@ -2251,22 +2362,44 @@ with tab_info:
                 for tb in tables:
                     st.markdown(tb)
 
-            st.markdown("#### 이미지 카드 (사진 대신)")
+            st.markdown("#### 🖼️ 이미지 카드 (사진 대신 · 자동 생성)")
             card_lines = [l.strip(" -•·◾") for l in ipost.get("요약카드", "").splitlines() if l.strip(" -•·◾")]
             footer = f"noori_world · {date.today():%Y.%m.%d} 기준"
             title0 = (ipost["제목목록"] or [pkw])[0]
             try:
-                c1, c2 = st.columns(2)
-                thumb = make_card(title0, [], footer, thumbnail=True)
-                summ = make_card(pkw, card_lines or ["[요약카드 내용 없음]"], footer)
-                with c1:
-                    st.image(thumb, caption="대표 썸네일")
-                    st.download_button("⬇️ 썸네일 PNG", thumb, f"{pkw.replace(' ', '_')}_thumb.png", "image/png")
-                with c2:
-                    st.image(summ, caption="한눈에 요약 카드")
-                    st.download_button("⬇️ 요약 카드 PNG", summ, f"{pkw.replace(' ', '_')}_summary.png", "image/png")
+                cards = [("대표 썸네일", make_card(title0, [], footer, thumbnail=True)),
+                         ("한눈에 요약", make_card(pkw, card_lines or ["[요약카드 내용 없음]"], footer))]
+                for t_, lines_ in section_cards(strip_cites(ipost["본문"])):
+                    cards.append((t_, make_card(t_, lines_, footer)))
+                st.caption(f"카드 {len(cards)}장 — 본문의 [🖼️] 자리에 순서대로 넣으면 글자만 이어지는 구간이 끊겨서 읽기 편해져요.")
+                for row in range(0, len(cards), 3):
+                    cols_ = st.columns(3)
+                    for col_, (label_, png_) in zip(cols_, cards[row:row + 3]):
+                        with col_:
+                            st.image(png_, caption=label_)
+                            st.download_button("⬇️ PNG", png_, f"{row + cols_.index(col_) + 1:02d}_{safe_name(label_)}.png",
+                                               "image/png", key=f"card_{row}_{label_}")
+                import io as _io
+                import zipfile as _zf
+                zb = _io.BytesIO()
+                with _zf.ZipFile(zb, "w") as z_:
+                    for i_, (label_, png_) in enumerate(cards, 1):
+                        z_.writestr(f"{i_:02d}_{safe_name(label_)}.png", png_)
+                st.download_button("🗂 카드 전부 ZIP으로 받기", zb.getvalue(), f"{safe_name(pkw)}_카드.zip",
+                                   "application/zip", width="stretch")
             except Exception as e:
                 st.caption(f"이미지 카드를 만들지 못했어요: {e}")
+            if ipost.get("이미지기획"):
+                with st.expander("📋 이미지 기획표 (어떤 이미지를 어디에 넣을지)", expanded=True):
+                    rows_ = [[c.strip() for c in l.split("|")] for l in ipost["이미지기획"].splitlines() if "|" in l]
+                    if rows_:
+                        width_ = max(len(r) for r in rows_)
+                        heads_ = ["번호", "들어갈 소제목", "종류", "담을 내용", "구하는 법"][:width_]
+                        st.dataframe(pd.DataFrame([r + [""] * (width_ - len(r)) for r in rows_],
+                                                  columns=heads_ + [f"열{i}" for i in range(len(heads_), width_)]),
+                                     hide_index=True, width="stretch")
+                    else:
+                        st.markdown(ipost["이미지기획"])
 
             st.markdown("#### 해시태그")
             st.code(ipost["해시태그"], language=None, wrap_lines=True)
