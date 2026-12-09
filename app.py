@@ -508,6 +508,151 @@ def prepare_images(files) -> list:
 
 
 # ════════════════════════════════════════════════════════════════
+# 1-1. 보관함 저장 · 내 블로그 RSS · 순위 확인
+# ════════════════════════════════════════════════════════════════
+
+BLOG_ID = secret("BLOG_ID", "noori_world")
+DATA_REPO = secret("DATA_REPO")          # 예: rudwns1223-bit/blog-data  (반드시 비공개 저장소)
+GITHUB_TOKEN = secret("GITHUB_TOKEN")
+DATA_PATH = "blog_autopilot_data.json"
+EMPTY_DATA = {"posts": [], "plans": []}
+
+
+def _gh_headers():
+    return {"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
+
+
+def store_mode() -> str:
+    return "github" if (DATA_REPO and GITHUB_TOKEN) else "session"
+
+
+def load_data() -> dict:
+    """보관함 데이터 읽기 (한 번 읽으면 세션에 보관)"""
+    if "_data" in st.session_state:
+        return st.session_state["_data"]
+    data = json.loads(json.dumps(EMPTY_DATA))
+    if store_mode() == "github":
+        try:
+            r = requests.get(f"https://api.github.com/repos/{DATA_REPO}/contents/{DATA_PATH}",
+                             headers=_gh_headers(), timeout=15)
+            if r.status_code == 200:
+                j = r.json()
+                data = json.loads(base64.b64decode(j["content"]).decode("utf-8"))
+                st.session_state["_data_sha"] = j["sha"]
+            elif r.status_code != 404:
+                st.session_state["_store_error"] = f"보관함 불러오기 실패 ({r.status_code}): {r.text[:150]}"
+        except Exception as e:
+            st.session_state["_store_error"] = f"보관함 불러오기 실패: {e}"
+    for k, v in EMPTY_DATA.items():
+        data.setdefault(k, list(v))
+    st.session_state["_data"] = data
+    return data
+
+
+def save_data(data: dict) -> bool:
+    st.session_state["_data"] = data
+    if store_mode() != "github":
+        return True
+    body = {"message": f"보관함 업데이트 {datetime.now():%Y-%m-%d %H:%M}",
+            "content": base64.b64encode(json.dumps(data, ensure_ascii=False, indent=1).encode()).decode()}
+    if st.session_state.get("_data_sha"):
+        body["sha"] = st.session_state["_data_sha"]
+    try:
+        r = requests.put(f"https://api.github.com/repos/{DATA_REPO}/contents/{DATA_PATH}",
+                         headers=_gh_headers(), json=body, timeout=20)
+        if r.status_code in (200, 201):
+            st.session_state["_data_sha"] = r.json()["content"]["sha"]
+            st.session_state.pop("_store_error", None)
+            return True
+        st.session_state["_store_error"] = f"보관함 저장 실패 ({r.status_code}): {r.text[:150]}"
+    except Exception as e:
+        st.session_state["_store_error"] = f"보관함 저장 실패: {e}"
+    return False
+
+
+def new_post_record(post: dict, kw: str, kind: str, extra: dict = None) -> dict:
+    return {
+        "id": datetime.now().strftime("%Y%m%d%H%M%S%f"),
+        "created": date.today().isoformat(), "kind": kind, "keyword": kw,
+        "title": (post.get("제목목록") or [kw])[0], "titles": post.get("제목목록", []),
+        "body": post.get("본문", ""), "tags": post.get("해시태그", ""),
+        "status": "초안", "url": "", "planned": "", "ranks": [], **(extra or {}),
+    }
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def blog_rss(blog_id: str) -> list:
+    """내 블로그 최근 글 (네이버 RSS) — 제목·링크·날짜·요약·태그"""
+    r = requests.get(f"https://rss.blog.naver.com/{blog_id}.xml", timeout=10,
+                     headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    root = ET.fromstring(r.content)
+    clean = lambda s: html.unescape(re.sub(r"<[^>]+>", " ", s or "")).strip()
+    out = []
+    for it in root.iter("item"):
+        d = it.findtext("pubDate", "")
+        try:
+            d = datetime.strptime(d[:16], "%a, %d %b %Y").strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+        out.append({"title": clean(it.findtext("title")), "link": it.findtext("link", ""),
+                    "date": d, "desc": clean(it.findtext("description")), "tags": it.findtext("tag", "")})
+    return out
+
+
+def my_recent_posts() -> list:
+    """실패하면 이번 접속 동안은 다시 시도하지 않아요 (화면이 느려지지 않게)"""
+    if not BLOG_ID or st.session_state.get("_rss_failed"):
+        return []
+    try:
+        return blog_rss(BLOG_ID)
+    except Exception:
+        st.session_state["_rss_failed"] = True
+        return []
+
+
+def used_keywords() -> dict:
+    """이미 쓴 키워드 → 글 제목 (보관함 + 내 블로그 최근 글 제목)"""
+    used = {}
+    for p in load_data()["posts"]:
+        if p.get("keyword"):
+            used[p["keyword"].replace(" ", "")] = p.get("title", "")
+    for r in my_recent_posts():
+        used.setdefault("__title__" + r["title"], r["title"])
+    return used
+
+
+def already_written(kw: str, used: dict) -> str:
+    k = kw.replace(" ", "")
+    if k in used:
+        return used[k]
+    for key, title in used.items():
+        if key.startswith("__title__") and k and k in title.replace(" ", ""):
+            return title
+    return ""
+
+
+def post_no(url: str) -> str:
+    m = re.search(r"(?:logNo=|/)(\d{9,})", url or "")
+    return m.group(1) if m else ""
+
+
+def check_rank(kw: str, blog_id: str, url: str, cid: str, csec: str, kind: str):
+    """네이버 블로그 검색(정확도순) 상위 100개 중 내 글 순위. 없으면 None"""
+    r = requests.get(NAVER_ENDPOINTS[kind]["blog"], params={"query": kw, "display": 100, "sort": "sim"},
+                     headers=naver_headers(kind, cid, csec), timeout=15)
+    r.raise_for_status()
+    no = post_no(url)
+    for i, it in enumerate(r.json().get("items", []), 1):
+        link = (it.get("link") or "") + " " + (it.get("bloggerlink") or "")
+        if no and no in link:
+            return i
+        if not no and blog_id and blog_id.lower() in link.lower():
+            return i
+    return None
+
+
+# ════════════════════════════════════════════════════════════════
 # 2. 점수 계산
 # ════════════════════════════════════════════════════════════════
 
@@ -1124,6 +1269,230 @@ def quality_check(body: str, kw: str, photos: int) -> dict:
 
 
 # ════════════════════════════════════════════════════════════════
+# 3-1. 원고 마무리 도구: 서식 복사 · 사진 정리 · 발행 준비도 · 체험단
+# ════════════════════════════════════════════════════════════════
+
+PHOTO_RE = re.compile(r"\[📷 사진:\s*([^\]]+?)\]")
+
+
+def photo_order(body: str, names: list) -> list:
+    """본문에 나온 순서대로 [(번호, 원래파일명, 설명)] — 업로드 파일명과 맞는 것만"""
+    out, seen = [], set()
+    for m in PHOTO_RE.finditer(body):
+        inner = m.group(1)
+        fname, _, desc = inner.partition(" - ")
+        fname = fname.strip()
+        match = next((n for n in names if n == fname or n.rsplit(".", 1)[0] == fname.rsplit(".", 1)[0]), None)
+        if match and match not in seen:
+            seen.add(match)
+            out.append((len(out) + 1, match, desc.strip()))
+    return out
+
+
+def safe_name(text: str, limit: int = 20) -> str:
+    t = re.sub(r"[^\w가-힣 -]", "", text).strip().replace(" ", "_")
+    return t[:limit] or "photo"
+
+
+def photos_zip(files, body: str) -> tuple:
+    """원고 순서대로 01_설명.jpg … 로 이름을 바꾼 ZIP. 본문에 안 쓴 사진은 99_후보_원래이름"""
+    import io
+    import zipfile
+    names = [f.name for f in files]
+    order = photo_order(body, names)
+    by_name = {f.name: f for f in files}
+    buf = io.BytesIO()
+    mapping = {}
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, orig, desc in order:
+            ext = orig.rsplit(".", 1)[-1].lower()
+            new = f"{n:02d}_{safe_name(desc)}.{ext}"
+            z.writestr(new, by_name[orig].getvalue())
+            mapping[orig] = new
+        for f in files:
+            if f.name not in mapping:
+                z.writestr(f"99_후보_{f.name}", f.getvalue())
+    return buf.getvalue(), mapping
+
+
+def body_to_html(body: str, mapping: dict = None) -> str:
+    """원고 텍스트 → 스마트에디터에 붙여넣기 좋은 서식 HTML"""
+    mapping = mapping or {}
+    ink, accent, muted = C["ink"], C["accent"], C["muted"]
+    out, in_list = [], False
+
+    def inline(t: str) -> str:
+        t = html.escape(t)
+        t = re.sub(r"\[✍️([^\]]*)\]", r'<span style="background:#FFF1B8;padding:1px 4px;border-radius:4px;">✍️\1</span>', t)
+        t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+        return t
+
+    def close_list():
+        nonlocal in_list
+        if in_list:
+            out.append("</ul>")
+            in_list = False
+
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line:
+            close_list()
+            continue
+        m = PHOTO_RE.fullmatch(line)
+        if m:
+            close_list()
+            fname, _, desc = m.group(1).partition(" - ")
+            label = mapping.get(fname.strip(), fname.strip())
+            out.append(f'<p style="text-align:center;color:{muted};font-size:13px;border:1px dashed #E8DCC8;'
+                       f'padding:14px;border-radius:8px;">📷 {html.escape(label)}<br>{html.escape(desc.strip())}</p>')
+            continue
+        if line.startswith("[📷 추가 사진 후보") or line.startswith("[🖼️"):
+            close_list()
+            out.append(f'<p style="color:{muted};font-size:13px;">{html.escape(line)}</p>')
+            continue
+        if line.startswith("▶"):
+            close_list()
+            out.append(f'<h3 style="font-size:20px;font-weight:700;color:{ink};margin:28px 0 10px;'
+                       f'border-left:4px solid {accent};padding-left:10px;">{inline(line.lstrip("▶ ").strip())}</h3>')
+            continue
+        if line.startswith(("📌", "❓", "☑️", "📍")):
+            close_list()
+            out.append(f'<p style="font-size:17px;font-weight:700;color:{accent};margin:22px 0 6px;">{inline(line)}</p>')
+            continue
+        if line.startswith(("Q.", "Q ")):
+            close_list()
+            out.append(f'<p style="font-weight:700;margin:12px 0 2px;">{inline(line)}</p>')
+            continue
+        if line.startswith(("- ", "• ", "◾", "☑", "✔")):
+            if not in_list:
+                out.append('<ul style="margin:4px 0 4px 18px;">')
+                in_list = True
+            out.append(f"<li>{inline(line.lstrip('-•◾☑✔ ').strip())}</li>")
+            continue
+        if line.startswith("|"):
+            close_list()
+            out.append(f'<p style="font-family:monospace;font-size:13px;">{html.escape(line)}</p>')
+            continue
+        close_list()
+        out.append(f'<p style="font-size:16px;line-height:1.9;color:{ink};margin:6px 0;">{inline(line)}</p>')
+    close_list()
+    return "\n".join(out)
+
+
+def rich_copy_button(html_body: str, plain: str, key: str):
+    """서식째 클립보드 복사 버튼 (+ 실패하면 미리보기를 드래그해서 복사)"""
+    import streamlit.components.v1 as components
+    payload = json.dumps({"html": html_body, "text": plain})
+    components.html(f"""
+<div style="font-family:Pretendard,sans-serif;">
+<button id="b" style="width:100%;padding:12px;border-radius:12px;border:1px solid {C['accent']};
+ background:{C['accent']};color:#fff;font-weight:700;font-size:15px;cursor:pointer;">📋 서식째 복사하기 (스마트에디터용)</button>
+<div id="m" style="text-align:center;font-size:13px;color:{C['muted']};margin-top:6px;"></div></div>
+<script>
+const d = {payload};
+document.getElementById('b').onclick = async () => {{
+  const m = document.getElementById('m');
+  try {{
+    await navigator.clipboard.write([new ClipboardItem({{
+      'text/html': new Blob([d.html], {{type:'text/html'}}),
+      'text/plain': new Blob([d.text], {{type:'text/plain'}}) }})]);
+    m.textContent = '복사 완료! 스마트에디터 본문에 Ctrl+V 하세요 ✨';
+  }} catch (e) {{
+    m.textContent = '이 브라우저에서는 막혔어요. 아래 미리보기를 드래그해서 복사하세요.';
+  }}
+}};
+</script>""", height=80)
+
+
+# ── 체험단 ──
+DISCLOSURE = "본 포스팅은 업체로부터 제품(서비스)을 무상으로 제공받아 솔직하게 작성했습니다."
+
+SPONSOR_PROMPT = """너는 체험단 가이드 분석가야. [가이드]에서 원고가 반드시 지켜야 할 조건만 뽑아 JSON으로 출력한다.
+{"필수키워드": ["..."], "필수링크": ["..."], "필수문구": ["..."], "금지표현": ["..."], "최소사진": 숫자 또는 null, "최소글자": 숫자 또는 null, "기타": ["..."]}
+가이드에 없는 항목은 빈 배열이나 null. JSON만 출력."""
+
+
+def extract_sponsor_rules(guide: str) -> dict:
+    raw = call_llm(provider, model, ai_key, SPONSOR_PROMPT, f"[가이드]\n{guide}", temperature=0.1,
+                   max_tokens=2000, fallback=gemini_fallback)
+    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
+    m = re.search(r"\{.*\}", raw, flags=re.S)
+    try:
+        return json.loads(m.group(0)) if m else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def sponsor_checks(body: str, titles: list, rules: dict, photos: int) -> list:
+    """[(통과여부, 항목)]"""
+    text = body + "\n" + "\n".join(titles or [])
+    checks = []
+    for k in rules.get("필수키워드", []) or []:
+        checks.append((k.replace(" ", "") in text.replace(" ", ""), f"필수 키워드 '{k}'"))
+    for l in rules.get("필수링크", []) or []:
+        checks.append((l in text, f"필수 링크 {l[:40]}"))
+    for ph in rules.get("필수문구", []) or []:
+        checks.append((ph.replace(" ", "") in text.replace(" ", ""), f"필수 문구 '{ph[:30]}'"))
+    for b in rules.get("금지표현", []) or []:
+        checks.append((b not in text, f"금지 표현 '{b}' 없음"))
+    if rules.get("최소사진"):
+        checks.append((photos >= int(rules["최소사진"]), f"사진 {rules['최소사진']}장 이상 (지금 {photos}장)"))
+    if rules.get("최소글자"):
+        checks.append((body_len(body) >= int(rules["최소글자"]), f"{rules['최소글자']}자 이상 (지금 {body_len(body):,}자)"))
+    first = "\n".join(body.strip().splitlines()[:6])
+    checks.append((any(w in first for w in ("제공받", "지원받", "협찬", "원고료")), "대가 표시 문구가 글 첫 부분에 있음"))
+    return checks
+
+
+# ── 발행 준비도 ──
+def readiness(post: dict, kw: str, q: dict, photos_target: int, target_lo: int = 0,
+              recent: list = None, sponsor: list = None) -> tuple:
+    """100점 만점 점수 + [(통과, 항목, 배점)]"""
+    body, titles = post.get("본문", ""), post.get("제목목록", [])
+    n_chars, n_photo = q["글자수(공백제외)"], q["사진 표시"] + body.count("[🖼️")
+    need_photo = photos_target if (photos_target and photos_target < 8) else max(8, min(photos_target or 8, 15))
+    items = [
+        (n_chars >= (target_lo or 1200), f"분량 {n_chars:,}자" + (f" (목표 {target_lo:,}자↑)" if target_lo else ""), 15),
+        (3 <= q["키워드 반복"] <= 7, f"키워드 반복 {q['키워드 반복']}회 (3~7회)", 10),
+        (bool(titles) and kw.replace(" ", "") in titles[0].replace(" ", "")[:20], "제목 앞쪽에 메인 키워드", 10),
+        (n_photo >= need_photo, f"사진·이미지 {n_photo}장 (권장 {need_photo}장↑)", 10),
+        (q["사진 최대 연속"] <= 2, "사진 2장 이하로 나눠 배치", 10),
+        (not q["직접 채울 빈칸"], f"확인 필요 빈칸 {len(q['직접 채울 빈칸'])}곳", 15),
+        (not q["AI 말투"], f"AI 말투 {len(q['AI 말투'])}건", 10),
+        (not q["예전 글과 겹침"], f"예전 글과 겹치는 문장 {len(q['예전 글과 겹침'])}개", 15),
+        (not q["반말 문장"], f"반말 메모체 {len(q['반말 문장'])}줄", 5),
+    ]
+    dup = ""
+    for r in recent or []:
+        if kw and kw.replace(" ", "") in r["title"].replace(" ", ""):
+            dup = f"{r['title']} ({r['date']})"
+            break
+    items.append((not dup, "같은 키워드로 쓴 최근 글 없음" + (f" — 겹침: {dup}" if dup else ""), 0))
+    for ok, label in sponsor or []:
+        items.append((ok, "[체험단] " + label, 0))
+    score = sum(w for ok, _, w in items if ok)
+    if sponsor and not all(ok for ok, _ in sponsor):
+        score = min(score, 79)   # 체험단 조건을 못 지키면 발행 불가 수준으로
+    return score, items
+
+
+def show_readiness(score: int, items: list):
+    color = C["olive"] if score >= 85 else (C["accent"] if score >= 65 else "#B4442F")
+    verdict = "바로 발행해도 좋아요" if score >= 85 else ("조금만 다듬으면 돼요" if score >= 65 else "아직 손볼 곳이 많아요")
+    rows = "".join(
+        f'<div style="display:flex;gap:8px;padding:3px 0;font-size:.88rem;">'
+        f'<span style="color:{C["olive"] if ok else "#B4442F"};font-weight:700;">{"✔" if ok else "✕"}</span>'
+        f'<span style="color:{C["ink"] if ok else "#8A3B2A"};">{html.escape(lbl)}</span></div>'
+        for ok, lbl, *_ in items)
+    st.markdown(
+        f'<div class="np-card" style="display:flex;gap:22px;align-items:flex-start;">'
+        f'<div style="min-width:120px;text-align:center;"><div class="l">발행 준비도</div>'
+        f'<div style="font-size:2.6rem;font-weight:800;color:{color};line-height:1.1;">{score}</div>'
+        f'<div class="d">{verdict}</div></div><div style="flex:1;display:grid;grid-template-columns:1fr 1fr;column-gap:20px;">{rows}</div></div>',
+        unsafe_allow_html=True)
+
+
+# ════════════════════════════════════════════════════════════════
 # 4-1. 비밀번호 잠금 (Secrets에 APP_PASSWORD가 있을 때만)
 #      공개 앱은 주소를 아는 누구나 열 수 있어서, 내 API 사용량을 남이 쓰지 못하게 막아요.
 # ════════════════════════════════════════════════════════════════
@@ -1203,7 +1572,15 @@ st.markdown(
     '<p>검색은 많고 경쟁은 적은 키워드를 찾고, 내 경험과 사진으로 네이버용 원고까지</p></div>'
     '<span class="np-chip">noori_world</span></div>', unsafe_allow_html=True)
 
-tab1, tab2, tab_info, tab3 = st.tabs(["🔥 1. 주제 발굴", "✍️ 2. 방문 후기", "📚 3. 정보성 글", "📌 운영 가이드"])
+if st.session_state.get("_pending_kw"):          # 캘린더에서 고른 키워드를 입력칸에 반영
+    _pk = st.session_state.pop("_pending_kw")
+    st.session_state["main_kw"] = _pk
+    st.session_state["info_kw"] = _pk
+if st.session_state.get("_store_error"):
+    st.warning("🗂 " + st.session_state["_store_error"])
+
+tab1, tab2, tab_info, tab_box, tab_cal, tab3 = st.tabs(
+    ["🔥 1. 주제 발굴", "✍️ 2. 방문 후기", "📚 3. 정보성 글", "🗂 보관함", "📅 시즌 캘린더", "📌 운영 가이드"])
 
 # ─────────────────────────── TAB 1 ───────────────────────────
 with tab1:
@@ -1370,7 +1747,12 @@ with tab1:
         st.subheader("📊 전체 키워드")
         st.caption("경쟁비율 = 블로그 문서수 ÷ 월간 검색량 (1 미만이면 검색 대비 글이 부족한 '블루오션') · "
                    "상승률 = 최근 7일 ÷ 이전 4주 검색 추이 (1.2 이상이면 뜨는 중)")
-        show = ["등급", "점수", "키워드", "월간검색량", "모바일", "블로그문서수", "경쟁비율", "상승률", "광고경쟁도"]
+        used = used_keywords()
+        df = df.copy()
+        df["이미 씀"] = df["키워드"].apply(lambda k: ("✔ " + already_written(k, used)[:24]) if already_written(k, used) else "")
+        show = ["등급", "점수", "키워드", "이미 씀", "월간검색량", "모바일", "블로그문서수", "경쟁비율", "상승률", "광고경쟁도"]
+        if (df["이미 씀"] != "").any():
+            st.caption("✔ 이미 씀 = 보관함이나 내 블로그 최근 글에 같은 키워드가 있어요. 같은 키워드로 또 쓰면 내 글끼리 순위를 나눠 가져요.")
         st.dataframe(
             df[show], width="stretch", hide_index=True,
             column_config={
@@ -1451,18 +1833,10 @@ def show_polish_button(state_key: str, evidence: str, kw: str, images=None):
                 st.error(f"검수 실패: {e}")
 
 
-def show_post(post: dict, kw: str, key: str, photos_target: int = 0):
+def show_post(post: dict, kw: str, key: str, photos_target: int = 0, target_lo: int = 0, sponsor: list = None):
     q = quality_check(post["본문"], kw, photos_target)
-    m1, m2, m3, m4 = st.columns(4)
-    with m1:
-        kpi_card("글자수 (공백 제외)", f"{q['글자수(공백제외)']:,}자", key=f"{key}_k1")
-    with m2:
-        kpi_card("키워드 반복", f"{q['키워드 반복']}회", "3~5회가 자연스러워요", key=f"{key}_k2")
-    with m3:
-        kpi_card("AI 말투", f"{len(q['AI 말투'])}건", "깔끔해요" if not q["AI 말투"] else "고칠 곳이 있어요",
-                 key=f"{key}_k3")
-    with m4:
-        kpi_card("확인 필요 빈칸", f"{len(q['직접 채울 빈칸'])}곳", key=f"{key}_k4")
+    score, items = readiness(post, kw, q, photos_target, target_lo, my_recent_posts(), sponsor)
+    show_readiness(score, items)
     if q["예전 글과 겹침"]:
         st.error(f"⚠️ 예전 블로그 글과 똑같은 문장 {len(q['예전 글과 겹침'])}개 — 그대로 올리면 네이버가 유사 문서로 볼 수 있어요. "
                  "'검수 및 다듬기'를 누르거나 직접 바꿔주세요:\n\n" + "\n".join(f"- {h}" for h in q["예전 글과 겹침"][:8]))
@@ -1473,6 +1847,31 @@ def show_post(post: dict, kw: str, key: str, photos_target: int = 0):
     if q["AI 말투"]:
         st.warning("AI 말투 발견: " + ", ".join(sorted(set(q["AI 말투"]))) + " → '검수 및 다듬기'를 누르거나 직접 고쳐주세요.")
     return q
+
+
+def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra: dict = None):
+    """발행 도구: 서식째 복사 · 사진 순서 ZIP · 보관함 저장"""
+    st.markdown("#### 🧰 발행 도구")
+    mapping, zip_bytes = {}, None
+    if files:
+        zip_bytes, mapping = photos_zip(files, post["본문"])
+    html_body = body_to_html(post["본문"], mapping)
+    rich_copy_button(html_body, post["본문"], key=f"copy_{key}")
+    t2, t3 = st.columns(2) if files else (None, st.container())
+    if files:
+        with t2:
+            st.download_button("🗂 사진 순서대로 ZIP 받기", zip_bytes, f"{safe_name(kw)}_사진.zip", "application/zip",
+                               width="stretch", key=f"zip_{key}",
+                               help="원고에 나오는 순서대로 01_, 02_… 이름을 붙였어요. 에디터에 한꺼번에 끌어 넣으면 순서대로 들어가요.")
+    with t3:
+        if st.button("💾 보관함에 저장", width="stretch", key=f"save_{key}"):
+            data = load_data()
+            data["posts"].insert(0, new_post_record(post, kw, kind, extra))
+            ok = save_data(data)
+            st.toast("보관함에 저장했어요 🗂" if ok else "저장에 실패했어요. 위쪽 안내를 확인하세요.")
+    with st.expander("👀 서식 미리보기 (복사 버튼이 안 되면 여기를 드래그해서 복사)"):
+        st.markdown(f'<div style="background:#fff;border-radius:12px;padding:18px 22px;">{html_body}</div>',
+                    unsafe_allow_html=True)
 
 
 # ─────────────────────────── TAB 2 ───────────────────────────
@@ -1597,6 +1996,38 @@ with tab2:
                 for c in competitors:
                     st.markdown(f"- [{c['title']}]({c['link']}) `{c['date']}`  \n  {c.get('desc', '')[:120]}")
 
+        sponsor_on = st.toggle("🎁 체험단 원고", value=False, help="업체 가이드를 붙여넣으면 조건을 지켰는지 자동으로 체크해요.")
+        sponsor_rules = {}
+        if sponsor_on:
+            sguide = st.text_area("업체 가이드 붙여넣기", height=130, key="sponsor_guide",
+                                  placeholder="예) 필수 키워드: 공릉역 돈까스, 공릉 맛집 / 지도 첨부 / 사진 15장 이상 / 링크: https://...")
+            if st.button("📋 가이드에서 조건 뽑기", disabled=not sguide.strip()):
+                if demo or not has_ai:
+                    st.session_state["sponsor_rules"] = {"필수키워드": [kw] if kw else [], "최소사진": 15}
+                else:
+                    with st.spinner("가이드를 읽는 중..."):
+                        try:
+                            st.session_state["sponsor_rules"] = extract_sponsor_rules(sguide)
+                        except Exception as e:
+                            st.error(f"조건 뽑기 실패: {e}")
+            r0 = st.session_state.get("sponsor_rules", {})
+            c1, c2 = st.columns(2)
+            with c1:
+                sk = st.text_input("필수 키워드 (쉼표)", ", ".join(r0.get("필수키워드") or []), key="sp_kw")
+                sl = st.text_input("필수 링크 (쉼표)", ", ".join(r0.get("필수링크") or []), key="sp_link")
+                sph = st.text_input("필수 문구 (쉼표)", ", ".join(r0.get("필수문구") or []), key="sp_phrase")
+            with c2:
+                sb = st.text_input("금지 표현 (쉼표)", ", ".join(r0.get("금지표현") or []), key="sp_ban")
+                smp = st.number_input("최소 사진 수", 0, 50, int(r0.get("최소사진") or 0), key="sp_photo")
+                smc = st.number_input("최소 글자수", 0, 5000, int(r0.get("최소글자") or 0), step=100, key="sp_chars")
+            disclosure = st.text_input("대가 표시 문구 (글 첫 부분에 넣어요)", DISCLOSURE, key="sp_disc")
+            split = lambda t: [x.strip() for x in t.split(",") if x.strip()]
+            sponsor_rules = {"필수키워드": split(sk), "필수링크": split(sl), "필수문구": split(sph),
+                             "금지표현": split(sb), "최소사진": smp or None, "최소글자": smc or None,
+                             "기타": r0.get("기타") or [], "대가표시": disclosure}
+            st.caption("공정위 추천·보증 심사지침에 따라 대가를 받은 글은 그 사실을 눈에 잘 띄게 밝혀야 해요.")
+        st.session_state["_sponsor_active"] = sponsor_rules if sponsor_on else None
+
         gen = st.button("🪄 원고 만들기", type="primary", width="stretch", disabled=not kw)
 
     with right:
@@ -1619,6 +2050,20 @@ with tab2:
                     else:
                         up = build_user_prompt(kw, sub_kws, post_type, info, full_memo, photos, competitors,
                                                style, guide, photo_names, can_see_photos=bool(images))
+                        sp = st.session_state.get("_sponsor_active")
+                        if sp:
+                            up += ("\n\n[체험단 원고 조건 — 반드시 지킬 것]\n"
+                                   f"- 글 첫 부분(인사 바로 다음)에 이 문구를 그대로 넣어라: {sp['대가표시']}\n"
+                                   f"- 필수 키워드(제목·본문에 자연스럽게): {', '.join(sp['필수키워드']) or '없음'}\n"
+                                   f"- 필수 링크(본문 끝 방문 정보에): {', '.join(sp['필수링크']) or '없음'}\n"
+                                   f"- 필수 문구: {', '.join(sp['필수문구']) or '없음'}\n"
+                                   f"- 금지 표현(절대 쓰지 마): {', '.join(sp['금지표현']) or '없음'}\n"
+                                   f"- 기타: {', '.join(sp.get('기타') or []) or '없음'}\n"
+                                   "- 체험단이어도 메모·사진에 없는 칭찬이나 과장은 쓰지 마.")
+                            evidence_sp = f"\n\n[체험단 필수 문구]\n{sp['대가표시']}"
+                        else:
+                            evidence_sp = ""
+                        st.session_state["review_evidence_sp"] = evidence_sp
                         system = REVIEW_PROMPT.replace("{lo}", f"{lo:,}").replace("{hi}", f"{hi:,}")
                         st.session_state["last_prompt"] = up
                         st.session_state["last_system"] = system
@@ -1632,8 +2077,11 @@ with tab2:
         if post:
             pkw = st.session_state.get("post_kw", kw)
             show_meta(post)
-            q = show_post(post, pkw, "review", st.session_state.get("post_photos", photos))
-            show_polish_button("post", evidence, pkw, images)
+            sp = st.session_state.get("_sponsor_active")
+            sp_checks = sponsor_checks(post["본문"], post["제목목록"], sp, len(photo_names) or
+                                       quality_check(post["본문"], pkw, 0)["사진 표시"]) if sp else None
+            q = show_post(post, pkw, "review", st.session_state.get("post_photos", photos), lo, sp_checks)
+            show_polish_button("post", evidence + st.session_state.get("review_evidence_sp", ""), pkw, images)
 
             with st.form("rewrite"):
                 fb = st.text_input("🔁 이렇게 고쳐줘", placeholder="예: 도입부를 퇴근길 이야기로, 메뉴 설명 순서를 사진 순서대로")
@@ -1663,6 +2111,8 @@ with tab2:
             if post.get("차별화포인트"):
                 with st.expander("💡 상위 글과 다른 점"):
                     st.markdown(post["차별화포인트"])
+            finishing_tools(post, pkw, "review", "방문 후기", files,
+                            {"sponsor": bool(st.session_state.get("_sponsor_active"))})
             if q["직접 채울 빈칸"]:
                 with st.expander(f"✍️ 발행 전 채울 빈칸 {len(q['직접 채울 빈칸'])}곳"):
                     for i, b in enumerate(q["직접 채울 빈칸"]):
@@ -1764,7 +2214,7 @@ with tab_info:
         if ipost:
             pkw = st.session_state.get("info_post_kw", ikw)
             show_meta(ipost)
-            show_post(ipost, pkw, "info")
+            show_post(ipost, pkw, "info", 3, ilo)
             grounding = (ipost.get("_meta") or {}).get("sources") or []
             show_polish_button("info_post", evidence_all + (
                 "\n\n[Google 검색 출처]\n" + "\n".join(f"- {g['title']} {g['uri']}" for g in grounding)
@@ -1834,12 +2284,254 @@ with tab_info:
             if not grounding and not picked:
                 st.caption("참고한 외부 자료가 없어요.")
 
+            finishing_tools(ipost, pkw, "info", "정보성 글")
             full = (f"[제목 후보]\n" + "\n".join(ipost["제목목록"]) + f"\n\n[본문]\n{ipost['본문']}\n\n"
                     f"[해시태그]\n{ipost['해시태그']}\n")
             st.download_button("⬇️ 원고 .txt 저장", full.encode("utf-8"),
                                f"{pkw.replace(' ', '_')}_info_{datetime.now():%m%d_%H%M}.txt", key="info_dl")
         else:
             st.info("① 키워드 → ② (Gemini면) Google 검색 켜기 / 네이버 자료 모으기 → ③ 내가 확인한 정보 → ④ '정보성 원고 만들기'")
+
+# ─────────────────────────── TAB 보관함 ───────────────────────────
+STATUSES = ["초안", "사진 넣는 중", "발행 완료", "수정 필요"]
+
+
+def rank_label(ranks: list) -> tuple:
+    """(최근 순위 텍스트, 변화 텍스트, 조언)"""
+    vals = [r.get("rank") for r in ranks]
+    if not vals:
+        return "확인 전", "", ""
+    cur = vals[-1]
+    cur_t = f"{cur}위" if cur else "100위 밖"
+    change = ""
+    if len(vals) >= 2:
+        prev = vals[-2]
+        a, b_ = (prev or 101), (cur or 101)
+        change = "→ 그대로" if a == b_ else (f"▲ {a - b_}계단" if b_ < a else f"▼ {b_ - a}계단")
+    tip = ""
+    if len(vals) >= 2 and all((v or 101) > 30 for v in vals[-2:]):
+        tip = "2번 연속 30위 밖이에요. 제목 앞쪽에 키워드를 다시 넣고, 첫 문단에 핵심 정보(가격·위치)를 올려보세요."
+    elif cur and cur <= 10:
+        tip = "상위 10위 안이에요 👍 이 글은 그대로 두고, 같은 지역 다른 키워드로 글을 늘려보세요."
+    return cur_t, change, tip
+
+
+with tab_box:
+    data = load_data()
+    posts = data["posts"]
+    mode = store_mode()
+    top = st.columns([3, 1.2])
+    with top[0]:
+        if mode == "github":
+            st.success(f"🔒 비공개 저장소 `{DATA_REPO}`에 자동 저장 중이에요. 새로고침해도 남아 있어요.")
+        else:
+            st.warning("지금은 임시 보관 상태라 새로고침하면 사라져요. 운영 가이드 탭의 '보관함 영구 저장 설정'을 따라 하면 "
+                       "GitHub 비공개 저장소에 자동 저장돼요. 그 전에는 아래 백업 파일로 보관하세요.")
+    with top[1]:
+        st.download_button("⬇️ 백업 파일 받기", json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8"),
+                           f"blog_autopilot_backup_{date.today()}.json", "application/json", width="stretch")
+    up_file = st.file_uploader("백업 파일 불러오기 (.json)", type=["json"], key="restore", label_visibility="collapsed")
+    if up_file and st.button("이 백업으로 덮어쓰기"):
+        try:
+            restored = json.loads(up_file.getvalue().decode("utf-8"))
+            for k, v in EMPTY_DATA.items():
+                restored.setdefault(k, list(v))
+            save_data(restored)
+            st.success("백업을 불러왔어요.")
+            st.rerun()
+        except Exception as e:
+            st.error(f"불러오기 실패: {e}")
+
+    published = [p_ for p_ in posts if p_["status"] == "발행 완료" and p_.get("keyword")]
+    top10 = sum(1 for p_ in published if p_["ranks"] and (p_["ranks"][-1].get("rank") or 101) <= 10)
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        kpi_card("전체 글", f"{len(posts)}개", key="box_k1")
+    with k2:
+        kpi_card("발행 완료", f"{len(published)}개", key="box_k2")
+    with k3:
+        kpi_card("상위 10위 안", f"{top10}개", "네이버 블로그 검색 기준", key="box_k3")
+    with k4:
+        drafts = sum(1 for p_ in posts if p_["status"] in ("초안", "사진 넣는 중", "수정 필요"))
+        kpi_card("손볼 글", f"{drafts}개", "초안·사진·수정 필요", key="box_k4")
+
+    # ── 순위 확인 ──
+    last_dates = [r["date"] for p_ in published for r in p_["ranks"]]
+    last = max(last_dates) if last_dates else ""
+    rc1, rc2 = st.columns([1.3, 2])
+    with rc1:
+        do_rank = st.button("📈 발행 글 순위 한 번에 확인", type="primary", width="stretch",
+                            disabled=not (published and (has_naver or demo)))
+    with rc2:
+        if last:
+            days = (date.today() - date.fromisoformat(last)).days
+            st.caption(f"마지막 확인: {last} ({days}일 전)" + (" — 일주일이 지났어요. 다시 확인해 보세요!" if days >= 7 else ""))
+        else:
+            st.caption("발행 완료 글에 키워드와 글 주소를 넣고 순위를 확인해 보세요. 일주일에 한 번이 적당해요.")
+    if do_rank:
+        import random
+        prog = st.progress(0, "순위 확인 중...")
+        for i, p_ in enumerate(published):
+            try:
+                if demo:
+                    rk = random.choice([None, 3, 7, 12, 25, 48])
+                else:
+                    rk = check_rank(p_["keyword"], BLOG_ID, p_.get("url", ""), nv_id, nv_sec, nv_kind)
+                p_["ranks"] = [r for r in p_["ranks"] if r["date"] != date.today().isoformat()]
+                p_["ranks"].append({"date": date.today().isoformat(), "rank": rk})
+            except Exception as e:
+                st.warning(f"'{p_['keyword']}' 확인 실패: {e}")
+            prog.progress((i + 1) / len(published), f"순위 확인 중... {p_['keyword']}")
+            time.sleep(0.15)
+        prog.empty()
+        save_data(data)
+        st.rerun()
+    st.caption("순위는 네이버 블로그 검색(정확도순) 상위 100개 기준이에요. 통합검색 화면 순서와는 조금 다를 수 있어요.")
+
+    # ── 목록 ──
+    f1, f2 = st.columns([2, 1])
+    with f1:
+        pick_status = st.multiselect("상태", STATUSES, default=STATUSES, label_visibility="collapsed")
+    with f2:
+        q_text = st.text_input("검색", placeholder="키워드·제목 검색", label_visibility="collapsed")
+    shown = [p_ for p_ in posts if p_["status"] in pick_status and
+             (not q_text or q_text in p_.get("keyword", "") or q_text in p_.get("title", ""))]
+    if not posts:
+        st.info("아직 저장한 원고가 없어요. 방문 후기·정보성 글 탭에서 원고를 만든 뒤 '💾 보관함에 저장'을 눌러주세요.")
+    for p_ in shown:
+        cur_t, change, tip = rank_label(p_["ranks"])
+        head = f"{p_['title'][:42]}  ·  {p_['status']}  ·  {cur_t} {change}"
+        with st.expander(head):
+            badge_row([(p_["kind"], "secondary"), (p_["keyword"] or "-", "outline"), (f"작성 {p_['created']}", "outline")]
+                      + ([("체험단", "default")] if p_.get("sponsor") else []), key=f"bd_{p_['id']}")
+            e1, e2, e3 = st.columns([1, 2, 1])
+            with e1:
+                new_status = st.selectbox("상태", STATUSES, index=STATUSES.index(p_["status"]), key=f"st_{p_['id']}")
+            with e2:
+                new_url = st.text_input("발행한 글 주소", p_.get("url", ""), key=f"url_{p_['id']}",
+                                        placeholder="https://blog.naver.com/아이디/글번호")
+            with e3:
+                planned = st.date_input("발행 예정일", value=date.fromisoformat(p_["planned"]) if p_.get("planned") else None,
+                                        key=f"pl_{p_['id']}")
+            b1, b2, b3, _ = st.columns([1, 1.3, 1, 2])
+            with b1:
+                if st.button("저장", key=f"sv_{p_['id']}", type="primary"):
+                    p_.update({"status": new_status, "url": new_url.strip(),
+                               "planned": planned.isoformat() if planned else ""})
+                    save_data(data)
+                    st.rerun()
+            with b2:
+                if st.button("🔎 내 블로그에서 주소 찾기", key=f"fd_{p_['id']}"):
+                    found = next((r for r in my_recent_posts()
+                                  if p_["keyword"].replace(" ", "") in r["title"].replace(" ", "")
+                                  or r["title"][:12] == p_["title"][:12]), None)
+                    if found:
+                        p_.update({"url": found["link"], "status": "발행 완료"})
+                        save_data(data)
+                        st.success(f"찾았어요: {found['title']}")
+                        st.rerun()
+                    else:
+                        st.info("최근 글에서 못 찾았어요. 주소를 직접 붙여넣어 주세요.")
+            with b3:
+                if st.button("삭제", key=f"del_{p_['id']}"):
+                    data["posts"] = [x for x in posts if x["id"] != p_["id"]]
+                    save_data(data)
+                    st.rerun()
+            if p_["ranks"]:
+                rdf = pd.DataFrame(p_["ranks"]).rename(columns={"date": "날짜", "rank": "순위"})
+                rdf["순위"] = rdf["순위"].fillna(101)
+                st.line_chart(rdf.set_index("날짜")["순위"], height=160, color=C["accent"])
+                st.caption("순위는 숫자가 낮을수록 좋아요 (101 = 100위 밖)" + (f" · 💡 {tip}" if tip else ""))
+            with st.expander("원고 보기"):
+                for t in p_.get("titles", [])[:5]:
+                    st.code(t, language=None)
+                st.code(p_.get("body", ""), language=None, wrap_lines=True)
+                if p_.get("tags"):
+                    st.code(p_["tags"], language=None, wrap_lines=True)
+
+# ─────────────────────────── TAB 시즌 캘린더 ───────────────────────────
+SEASON_EVENTS = [  # (월, 일, 이름, 키워드) — 날짜가 매년 같은 날만
+    (1, 1, "신정·새해", ["신년 모임 장소", "새해 브런치"]),
+    (2, 14, "발렌타인데이", ["발렌타인 디저트", "데이트 맛집"]),
+    (3, 14, "화이트데이", ["화이트데이 디저트", "데이트 코스"]),
+    (4, 5, "벚꽃 시즌", ["벚꽃 카페", "피크닉 도시락"]),
+    (5, 5, "어린이날", ["아이랑 가기 좋은 맛집", "키즈 카페"]),
+    (5, 8, "어버이날", ["어버이날 외식", "부모님 모시고 가기 좋은 식당"]),
+    (6, 15, "빙수·여름 시작", ["빙수 맛집", "냉면 맛집"]),
+    (7, 15, "복날 시즌 (매년 날짜 확인)", ["삼계탕 맛집", "보양식"]),
+    (8, 1, "여름 휴가철", ["휴가 맛집", "물회 맛집"]),
+    (9, 10, "가을 제철", ["전어", "대하구이"]),
+    (10, 31, "할로윈", ["할로윈 디저트", "할로윈 카페"]),
+    (11, 11, "빼빼로데이", ["빼빼로데이 선물", "디저트 카페"]),
+    (11, 20, "방어·굴 시즌", ["방어회", "굴보쌈"]),
+    (12, 25, "크리스마스", ["크리스마스 케이크 예약", "크리스마스 데이트 맛집"]),
+    (12, 31, "연말·송년회", ["송년회 장소", "연말 모임 맛집"]),
+]
+
+
+def upcoming_events(today: date, weeks: int = 10) -> list:
+    out = []
+    for y in (today.year, today.year + 1):
+        for m, d, name, kws in SEASON_EVENTS:
+            ev = date(y, m, d)
+            start, end = ev - timedelta(days=21), ev - timedelta(days=7)
+            if today - timedelta(days=7) <= ev <= today + timedelta(weeks=weeks):
+                out.append({"date": ev, "start": start, "end": end, "name": name, "kws": kws})
+    return sorted(out, key=lambda e: e["date"])
+
+
+with tab_cal:
+    today = date.today()
+    cal_region = st.text_input("내 주력 지역 (선택 · 키워드 앞에 붙여요)", key="cal_region", placeholder="예: 공릉역")
+    used = used_keywords()
+    evs = upcoming_events(today)
+    pre = (cal_region.strip() + " ") if cal_region.strip() else ""
+
+    st.subheader("✍️ 지금 써야 할 시즌 글")
+    now_evs = [e for e in evs if e["start"] <= today <= e["date"]]
+    if not now_evs:
+        st.caption("지금 바로 써야 할 시즌 글은 없어요. 아래 일정에서 다음 시즌을 미리 준비해 보세요.")
+    cols = st.columns(max(len(now_evs), 1))
+    for col, e in zip(cols, now_evs):
+        with col, st.container(border=True):
+            dleft = (e["date"] - today).days
+            late = today > e["end"]
+            st.markdown(f"**{e['name']}** · {e['date']:%m/%d} (D-{dleft})")
+            st.caption("⚠️ 권장 시기를 지났어요. 지금이라도 빨리!" if late else f"권장 작성: {e['start']:%m/%d} ~ {e['end']:%m/%d}")
+            for kw_ in e["kws"]:
+                full_kw = pre + kw_
+                done = already_written(full_kw, used)
+                if st.button(("✔ " if done else "✏️ ") + full_kw, key=f"ev_{e['date']}_{kw_}", width="stretch",
+                             help=("이미 쓴 글: " + done) if done else "누르면 이 키워드가 글쓰기 탭에 들어가요"):
+                    st.session_state["_pending_kw"] = full_kw
+                    st.rerun()
+
+    st.subheader("🗓 앞으로 10주 일정")
+    plans = [p_ for p_ in load_data()["posts"] if p_.get("planned")]
+    week0 = today - timedelta(days=today.weekday())
+    rows = []
+    for w in range(10):
+        ws, we = week0 + timedelta(weeks=w), week0 + timedelta(weeks=w, days=6)
+        write = [e["name"] for e in evs if e["start"] <= we and e["end"] >= ws]
+        happen = [f"{e['name']} {e['date']:%m/%d}" for e in evs if ws <= e["date"] <= we]
+        mine = [p_["title"][:20] for p_ in plans if ws.isoformat() <= p_["planned"] <= we.isoformat()]
+        rows.append({"주": f"{ws:%m/%d} ~ {we:%m/%d}" + (" (이번 주)" if w == 0 else ""),
+                     "✏️ 써두면 좋은 글": ", ".join(write), "🎉 시즌 당일": ", ".join(happen),
+                     "📌 내 발행 예정": ", ".join(mine)})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.caption("시즌 글은 당일 2~3주 전에 올려야 검색이 몰릴 때 자리를 잡아요. "
+               "'📌 내 발행 예정'은 보관함에서 원고마다 발행 예정일을 정하면 나타나요. 키워드 버튼을 누른 뒤 "
+               "📚 3. 정보성 글(가격·예약 정리) 또는 ✍️ 2. 방문 후기 탭으로 이동하세요.")
+
+    m_now, m_next = today.month, today.month % 12 + 1
+    st.subheader("🍽 이번 달·다음 달 제철 키워드")
+    for m_ in (m_now, m_next):
+        chips = []
+        for kw_ in FOOD_SEASON_SEEDS[m_]:
+            done = already_written(pre + kw_, used)
+            chips.append(((("✔ " if done else "") + pre + kw_), "secondary" if done else "outline"))
+        st.caption(f"{m_}월")
+        badge_row(chips, key=f"season_{m_}")
 
 # ─────────────────────────── TAB 3 ───────────────────────────
 with tab3:
@@ -1850,6 +2542,19 @@ with tab3:
 3. **방문 후기** 탭에 사진·메모를 넣고 초안 받기 → **✨ 검수 및 다듬기**로 지어낸 내용 정리
 4. 스마트에디터에 붙여넣고 **빈칸 채우기 + 내 말투로 30% 이상 고치기** + 직접 찍은 사진 넣기
 5. 발행
+
+### 보관함 영구 저장 설정 (한 번만)
+보관함은 GitHub **비공개** 저장소에 저장돼요. 코드가 있는 공개 저장소와는 따로 만들어요.
+1. GitHub → **New repository** → 이름 `blog-data` → **Private** 선택 → **Add a README file** 체크 → Create
+2. 오른쪽 위 프로필 사진 → **Settings** → 맨 아래 **Developer settings** → **Personal access tokens** → **Fine-grained tokens** → **Generate new token**
+3. Repository access: **Only select repositories** → `blog-data` 선택
+4. Permissions → Repository permissions → **Contents: Read and write** → Generate token → `github_pat_…` 복사
+5. Streamlit Secrets에 추가:
+```
+BLOG_ID = "noori_world"
+DATA_REPO = "내GitHub아이디/blog-data"
+GITHUB_TOKEN = "github_pat_..."
+```
 
 ### 왜 '완전 자동 발행'이 아닌가요?
 네이버는 AI로 대량 생산된 글, 실제 경험이 없는 글을 걸러내는 쪽으로 검색 로직을 계속 강화하고 있어요.
