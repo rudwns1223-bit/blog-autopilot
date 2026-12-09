@@ -12,6 +12,7 @@ import re
 from collections import Counter
 
 from config import Settings
+from domain.prompts import RELEVANCE_PROMPT
 from domain.analyzer import (GENERIC_TOKENS, already_written, split_region, used_keywords, vacancy_label,
                              vacancy_stats)
 from services.naver_api import blog_stats_parallel, blog_stats_raw, searchad_related
@@ -21,6 +22,10 @@ TITLE_STOP = GENERIC_TOKENS | {"솔직", "후기", "방문", "다녀왔어요", 
                                "메뉴판", "가격", "주차", "웨이팅", "다녀온", "먹어본", "진짜", "완전", "그리고", "에서", "까지",
                                "있는", "좋은", "맛있는", "추천해요", "추천합니다", "체험단", "협찬", "제공", "광고"}
 # 검색광고 키가 없을 때 쓰는 기본 의도 단어
+# 지명이 다른 뜻으로 읽히는 키워드(하계=여름, 방학 등) — AI 검수가 없을 때도 빼요
+OFF_TOPIC = ("휴가", "방학", "올림픽", "캠프", "학기", "인턴", "세미나", "유니버시아드", "보양식", "패션", "코디", "원피스",
+             "수영복", "스포츠", "아파트", "부동산", "매매", "전세", "월세", "학원", "병원", "치과", "채용", "알바", "날씨",
+             "버스", "지하철", "시간표", "축제일정")
 INTENTS = ["추천", "가성비", "혼밥", "데이트", "점심", "저녁", "회식", "주차", "웨이팅", "포장", "배달", "신상", "분위기",
            "술집", "카페", "디저트", "브런치", "모임", "아이랑", "늦게까지"]
 
@@ -46,6 +51,21 @@ def title_words(titles: list, place: str, core: str, top: int = 8) -> list:
             seen.add(w)
             cnt[w] += 1
     return [w for w, c in cnt.most_common(top * 2) if c >= 2][:top]
+
+
+def ai_relevance(cfg: Settings, topic: str, keywords: list) -> tuple:
+    """AI로 주제와 맞는 키워드만 남기기 → (남길 키워드 set, 지역 해석 한 줄). 실패하면 (빈 set, '')"""
+    from domain.writer import ask
+    from services.llm import extract_json
+    try:
+        raw, _ = ask(cfg, RELEVANCE_PROMPT, f"[주제] {topic}\n[키워드]\n" + "\n".join(keywords[:80]),
+                     temperature=0.1, max_tokens=3000)
+        got = extract_json(raw, "object") or {}
+        norm = {k.replace(" ", ""): k for k in keywords}
+        keep = {norm[x.replace(" ", "")] for x in got.get("남길것", []) if isinstance(x, str) and x.replace(" ", "") in norm}
+        return keep, str(got.get("지역해석") or "")
+    except Exception:
+        return set(), ""
 
 
 def opportunity(vac: int, vol, docs) -> int:
@@ -99,9 +119,10 @@ def hunt(cfg: Settings, topic: str, min_vol: int = 50, max_candidates: int = 40,
     say = on_progress or (lambda pct, msg: None)
     place, modifier, core = split_region(topic)
     if not core:
-        return {"rows": [], "evidence": {}, "notes": ["주제를 입력해 주세요."], "topic_titles": []}
+        return {"rows": [], "evidence": {}, "notes": ["주제를 입력해 주세요."], "topic_titles": [], "interpretation": ""}
     notes = []
     used = used_keywords(cfg.blog_id)
+    interpretation = f"'{core}'이 들어간 {modifier or '맛집'}·먹거리 키워드만 찾았어요."
 
     if cfg.demo:
         say(60, "데모 데이터로 조사하는 중...")
@@ -124,7 +145,10 @@ def hunt(cfg: Settings, topic: str, min_vol: int = 50, max_candidates: int = 40,
         vols = {}
         if cfg.has_searchad:
             say(15, "실제로 검색되는 연관 키워드를 모으는 중...")
-            hints1 = list(dict.fromkeys([topic, place + (modifier or ""), place, f"{core}맛집"]))[:5]
+            # 지명 단독('하계')은 다른 뜻(여름)으로 읽혀서 쓰지 않고, 늘 '지명+맛집/카페' 꼴로만 물어봐요
+            what = modifier or "맛집"
+            hints1 = list(dict.fromkeys([topic, f"{place}{what}", f"{core}역{what}", f"{core}동{what}",
+                                         f"{place}맛집"]))[:5]
             try:
                 rel = searchad_related(tuple(hints1), cfg.sa_cid, cfg.sa_acc, cfg.sa_sec)
                 for r in rel:
@@ -150,6 +174,19 @@ def hunt(cfg: Settings, topic: str, min_vol: int = 50, max_candidates: int = 40,
         if not vols:
             for kw in mined + [f"{place} {w}" for w in INTENTS]:
                 cand.setdefault(kw, None)
+        cand = {k: v for k, v in cand.items() if not any(w in k for w in OFF_TOPIC)}
+        # AI 검수: 지명이 다른 뜻으로 쓰였거나 음식과 상관없는 후보 빼기 (AI 1회)
+        if cfg.ai_ready and len(cand) > 3:
+            say(33, "주제와 상관없는 키워드를 거르는 중...")
+            keep, interp = ai_relevance(cfg, topic, list(cand))
+            if keep:
+                dropped = [k for k in cand if k not in keep]
+                cand = {k: v for k, v in cand.items() if k in keep}
+                if dropped:
+                    notes.append(f"주제와 상관없어 보여서 뺀 키워드 {len(dropped)}개: {', '.join(dropped[:6])}"
+                                 + (" …" if len(dropped) > 6 else ""))
+            if interp:
+                interpretation = f"'{topic}'을 '{interp}'(으)로 보고 찾았어요."
         head = topic.replace(" ", "")
         ordered = sorted(cand, key=lambda k: -(cand[k] or 0))
         # 검색량 1위 몇 개(대표 키워드)는 늘 꽉 차 있어서, 중간·롱테일 쪽에 자리를 더 줘요
@@ -187,4 +224,5 @@ def hunt(cfg: Settings, topic: str, min_vol: int = 50, max_candidates: int = 40,
         evidence[kw] = list(zip(s.get("dates", []), s.get("titles", [])))
     rows.sort(key=lambda r: -r["기회점수"])
     say(100, "완료!")
-    return {"rows": rows, "evidence": evidence, "notes": notes, "topic_titles": topic_titles}
+    return {"rows": rows, "evidence": evidence, "notes": notes, "topic_titles": topic_titles,
+            "interpretation": interpretation}
