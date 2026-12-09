@@ -284,8 +284,12 @@ def blog_stats_raw(query: str, cid: str, csec: str, kind: str = "hub") -> dict:
             continue
         r.raise_for_status()
         j = r.json()
+        items = j.get("items", [])
+        clean = lambda x: html.unescape(re.sub(r"<[^>]+>", "", x or "")).strip()
         stats = {"total": int(j.get("total", 0)),
-                 "dates": [it.get("postdate", "") for it in j.get("items", []) if it.get("postdate")]}
+                 "dates": [it.get("postdate", "") for it in items],
+                 "titles": [clean(it.get("title")) for it in items],
+                 "links": [it.get("link", "") for it in items]}
         with _TOTAL_LOCK:
             _TOTAL_CACHE[key] = (time.time(), stats)
         return stats
