@@ -2,6 +2,7 @@
 ui/tab_discover.py — 🔥 1. 주제 발굴
 시드 키워드 → 연관 키워드(검색광고) → 블로그 문서수(병렬 조회) → 상승률(데이터랩) → 점수화 → TOP 5
 """
+import html
 import re
 import time
 from datetime import date, datetime
@@ -10,10 +11,11 @@ import pandas as pd
 import requests
 import streamlit as st
 
-from config import CATEGORY_SEEDS
+from config import C, CATEGORY_SEEDS
 from domain.analyzer import (VACANCY_EMPTY, VACANCY_MID, already_written, build_seeds, score_row, season_words,
                              split_region, used_keywords, vacancy_label, vacancy_stats)
 from domain.demo import DEMO_TRENDS, demo_keywords
+from domain.hunter import hunt
 from domain.writer import suggest_seeds
 from services.naver_api import blog_stats_parallel, datalab_growth, google_trends_kr, searchad_related
 from ui.components import badge_row, kpi_card
@@ -31,10 +33,102 @@ def _title_hit(title: str, kw: str) -> str:
     return "△" if toks and all(x in t for x in toks) else ""
 
 
+def _evidence_table(ev: dict, kw: str):
+    """키워드의 상위 10개 글: 작성일 · 경과일 · 제목 · 키워드 포함 여부"""
+    rows_ev = []
+    for d_, t_ in ev.get(kw, []):
+        try:
+            age = (date.today() - datetime.strptime(str(d_)[:8], "%Y%m%d").date()).days
+        except ValueError:
+            age = None
+        rows_ev.append({"작성일": f"{str(d_)[:4]}-{str(d_)[4:6]}-{str(d_)[6:8]}" if d_ else "-",
+                        "경과일": age, "제목": t_, "키워드 포함": _title_hit(t_, kw)})
+    if rows_ev:
+        st.dataframe(pd.DataFrame(rows_ev), hide_index=True, width="stretch",
+                     column_config={"경과일": st.column_config.NumberColumn(format="%d일")})
+        st.caption("✅ = 제목에 키워드가 그대로 · △ = 단어만 흩어져 있음 · 빈칸 = 이 키워드를 노린 글이 아님. "
+                   "✅가 적을수록, 경과일이 길수록 새 글이 치고 들어갈 자리가 있어요.")
+    else:
+        st.caption("이 키워드는 상위 글 정보를 못 가져왔어요.")
+
+
+def _hunter_section(cfg):
+    """🏚 주제 하나 → 빈집 키워드 자동 탐색"""
+    with st.container(border=True):
+        st.markdown("### 🏚 빈집 키워드 자동 찾기")
+        st.caption("주제 하나만 넣으면 실제로 검색되는 연관 키워드를 넓게 모은 뒤, 키워드마다 상위 10개 글을 조사해서 "
+                   "'상위 글이 이 키워드를 제대로 노리지 않았거나 오래된' 빈집을 골라줘요. (30초~1분)")
+        h1, h2, h3 = st.columns([2.4, 1, 1.1])
+        with h1:
+            topic = st.text_input("주제", key="hunt_topic", placeholder="예: 공릉 맛집, 성수 카페, 노량진 방어회",
+                                  label_visibility="collapsed")
+        with h2:
+            hmin = st.number_input("최소 월간 검색량", 0, 100_000, 50, step=50, key="hunt_min", label_visibility="collapsed",
+                                   help="이보다 검색이 적은 키워드는 빼요. 동네 키워드는 50~100이 적당해요.")
+        with h3:
+            go = st.button("🏚 빈집 찾기", type="primary", width="stretch", disabled=not topic.strip(), key="hunt_go")
+        st.caption(f"최소 월간 검색량 {hmin:,}회 · 검색광고 키가 있으면 실제 검색량 기준, 없으면 상위 글 제목에서 조합을 만들어요.")
+        if go:
+            prog = st.progress(0, "준비 중...")
+            try:
+                res = hunt(cfg, topic.strip(), min_vol=int(hmin), on_progress=lambda p_, m_: prog.progress(p_, m_))
+                st.session_state["hunt_result"] = {"topic": topic.strip(), **res}
+            except Exception as e:
+                st.error(f"빈집 찾기 실패: {e}")
+            prog.empty()
+
+        res = st.session_state.get("hunt_result")
+        if not res:
+            return
+        for n_ in res.get("notes", []):
+            st.caption("ℹ️ " + n_)
+        rows = res.get("rows", [])
+        if not rows:
+            st.info("조사할 수 있는 후보가 없었어요. 주제를 더 넓게(예: '공릉 맛집') 하거나 최소 검색량을 낮춰 보세요.")
+            return
+        good = [r for r in rows if r["빈집"] == "🏚 빈집"]
+        st.markdown(f"**'{res['topic']}' 후보 {len(rows)}개 중 🏚 빈집 {len(good)}개** — 기회 점수 순 (빈집 55% + 경쟁 낮음 25% + 검색량 20%)")
+        for i, r in enumerate(rows[:8]):
+            c1, c2, c3 = st.columns([5, 1, 1])
+            with c1:
+                tag = {"🏚 빈집": C["olive"], "보통": C["accent"]}.get(r["빈집"], C["muted"])
+                done = f' · <span style="color:{C["muted"]}">✔ 이미 씀</span>' if r.get("이미 씀") else ""
+                st.markdown(
+                    f'<div class="np-card" style="padding:10px 14px;height:auto;">'
+                    f'<div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;">'
+                    f'<div><b style="font-size:1.02rem;">{i + 1}. {html.escape(r["키워드"])}</b>'
+                    f' <span style="color:{tag};font-weight:700;font-size:.85rem;">{r["빈집"]}</span>{done}</div>'
+                    f'<div style="color:{C["accent"]};font-weight:800;white-space:nowrap;">{r["기회점수"]}점</div></div>'
+                    f'<div class="d" style="color:{C["muted"]};font-size:.82rem;margin-top:4px;">{html.escape(r["이유"])}</div>'
+                    f'</div>', unsafe_allow_html=True)
+            with c2:
+                if st.button("✍️ 후기", key=f"hunt_rv_{i}", width="stretch", help="방문 후기 탭 키워드로 넣어요"):
+                    st.session_state["_pending_kw"] = r["키워드"]
+                    st.toast(f"'{r['키워드']}' → 위쪽 ✍️ 2. 방문 후기 탭을 눌러주세요")
+                    st.rerun()
+            with c3:
+                if st.button("📚 정보", key=f"hunt_in_{i}", width="stretch", help="정보성 글 탭 키워드로 넣어요"):
+                    st.session_state["_pending_kw"] = r["키워드"]
+                    st.toast(f"'{r['키워드']}' → 위쪽 📚 3. 정보성 글 탭을 눌러주세요")
+                    st.rerun()
+        with st.expander(f"📋 후보 {len(rows)}개 전체 표 · 🔎 근거 보기"):
+            df_h = pd.DataFrame(rows)[["기회점수", "키워드", "빈집", "빈집점수", "제목일치", "평균경과일", "월간검색량",
+                                       "블로그문서수", "이미 씀"]]
+            st.dataframe(df_h, hide_index=True, width="stretch",
+                         column_config={"기회점수": st.column_config.ProgressColumn("기회점수", min_value=0, max_value=100,
+                                                                                  format="%d"),
+                                        "평균경과일": st.column_config.NumberColumn("평균 경과일", format="%d일")})
+            pick_h = st.selectbox("근거를 볼 키워드", [r["키워드"] for r in rows], key="hunt_ev")
+            _evidence_table(res.get("evidence", {}), pick_h)
+            st.download_button("⬇️ 빈집 후보 CSV", df_h.to_csv(index=False).encode("utf-8-sig"),
+                               f"vacancy_{res['topic'].replace(' ', '_')}_{date.today()}.csv", "text/csv", key="hunt_csv")
+
 def render(cfg):
     demo, has_ai, has_naver, has_searchad = cfg.demo, cfg.has_ai, cfg.has_naver, cfg.has_searchad
     sa_cid, sa_acc, sa_sec = cfg.sa_cid, cfg.sa_acc, cfg.sa_sec
     nv_id, nv_sec, nv_kind = cfg.nv_id, cfg.nv_sec, cfg.nv_kind
+    _hunter_section(cfg)
+    st.markdown("### 🔍 시드로 직접 찾기")
     c1, c2, c3 = st.columns([1.2, 1, 1.4])
     with c1:
         category = st.selectbox("블로그 카테고리", list(CATEGORY_SEEDS.keys()))
@@ -255,22 +349,7 @@ def render(cfg):
         if ev and has_vac:
             with st.expander("🔎 빈집 근거 보기 — 이 키워드 상위 10개 글", expanded=False):
                 pick_ev = st.selectbox("키워드", df["키워드"].tolist(), key="ev_kw", label_visibility="collapsed")
-                rows_ev = []
-                for d_, t_ in ev.get(pick_ev, []):
-                    try:
-                        age = (date.today() - datetime.strptime(str(d_)[:8], "%Y%m%d").date()).days
-                    except ValueError:
-                        age = None
-                    m_ = _title_hit(t_, pick_ev)
-                    rows_ev.append({"작성일": f"{str(d_)[:4]}-{str(d_)[4:6]}-{str(d_)[6:8]}" if d_ else "-",
-                                    "경과일": age, "제목": t_, "키워드 포함": m_})
-                if rows_ev:
-                    st.dataframe(pd.DataFrame(rows_ev), hide_index=True, width="stretch",
-                                 column_config={"경과일": st.column_config.NumberColumn(format="%d일")})
-                    st.caption("✅ = 제목에 키워드가 그대로 · △ = 단어만 흩어져 있음 · 빈칸 = 이 키워드를 노린 글이 아님. "
-                               "✅가 적을수록, 경과일이 길수록 새 글이 치고 들어갈 자리가 있어요.")
-                else:
-                    st.caption("이 키워드는 상위 글 정보를 못 가져왔어요.")
+                _evidence_table(ev, pick_ev)
         st.divider()
         pick_col, sub_col = st.columns([1, 1])
         with pick_col:
