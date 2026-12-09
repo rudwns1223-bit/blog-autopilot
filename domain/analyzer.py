@@ -304,26 +304,32 @@ def upcoming_events(today: date, weeks: int = 10) -> list:
 # ════════════════════════════════════════════════════════════════
 def vacancy_stats(dates: list, today: date = None) -> dict:
     """상위 10개 글 작성일 → 평균 경과일 / 6개월(180일) 이상 노후 글 비율 / 빈집 점수(0~100)
-    빈집 점수가 높을수록 상위 글이 오래돼서 새 글이 치고 들어갈 자리가 있어요."""
+    네이버 블로그 검색은 최신 글을 많이 올려 줘서 1년 넘은 글이 상위에 남는 경우가 드물어요.
+    그래서 '평균 4개월이면 만점'으로 잡고, 3개월·6개월 넘은 글 비율을 함께 봐요.
+      빈집 점수 = 평균 경과일(120일 = 50점) + 3개월 넘은 글 비율(30점) + 6개월 넘은 글 비율(20점)"""
     today = today or date.today()
     ages = []
     for d in dates or []:
         try:
-            ages.append((today - datetime.strptime(str(d)[:8], "%Y%m%d").date()).days)
+            ages.append(max((today - datetime.strptime(str(d)[:8], "%Y%m%d").date()).days, 0))
         except ValueError:
             continue
     if not ages:
         return {"평균경과일": None, "노후비율": None, "빈집점수": None}
     avg = sum(ages) / len(ages)
-    old = sum(1 for a in ages if a >= 180) / len(ages)
-    score = round(60 * old + 40 * min(avg / 365, 1))
-    return {"평균경과일": round(avg), "노후비율": round(old * 100), "빈집점수": score}
+    old90 = sum(1 for a in ages if a >= 90) / len(ages)
+    old180 = sum(1 for a in ages if a >= 180) / len(ages)
+    score = round(50 * min(avg / 120, 1) + 30 * old90 + 20 * old180)
+    return {"평균경과일": round(avg), "노후비율": round(old180 * 100), "빈집점수": score}
+
+
+VACANCY_EMPTY, VACANCY_MID = 55, 25
 
 
 def vacancy_label(score) -> str:
     if score is None:
         return "-"
-    return "🏚 빈집" if score >= 60 else ("보통" if score >= 35 else "꽉 참")
+    return "🏚 빈집" if score >= VACANCY_EMPTY else ("보통" if score >= VACANCY_MID else "꽉 참")
 
 
 GENERIC_TOKENS = {"맛집", "카페", "추천", "후기", "가격", "메뉴", "예약", "주차", "웨이팅", "포장", "배달", "근처", "주변",
