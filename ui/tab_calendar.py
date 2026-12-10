@@ -7,10 +7,10 @@ from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 
-from config import FOOD_SEASON_SEEDS
+from config import FOOD_SEASON_SEEDS, PAGE_INFO, PAGE_REVIEW
 from domain.analyzer import already_written, upcoming_events, used_keywords
 from services.storage import load_data
-from ui.components import badge_row
+from ui.components import badge_row, go_to
 
 
 def render(cfg):
@@ -36,9 +36,10 @@ def render(cfg):
                 full_kw = pre + kw_
                 done = already_written(full_kw, used)
                 if st.button(("✔ " if done else "✏️ ") + full_kw, key=f"ev_{e['date']}_{kw_}", width="stretch",
-                             help=("이미 쓴 글: " + done) if done else "누르면 이 키워드가 글쓰기 탭에 들어가요"):
-                    st.session_state["_pending_kw"] = full_kw
-                    st.rerun()
+                             help=("이미 쓴 글: " + done) if done else "누르면 이 키워드로 글쓰기 화면으로 바로 이동해요"):
+                    to_review = any(w in full_kw for w in ("맛집", "카페", "식당", "브런치", "술집"))
+                    go_to(PAGE_REVIEW if to_review else PAGE_INFO, full_kw,
+                          f"'{full_kw}' → {'방문 후기' if to_review else '정보성 글'} 화면으로 왔어요")
 
     st.subheader("🗓 앞으로 10주 일정")
     all_posts = load_data()["posts"]

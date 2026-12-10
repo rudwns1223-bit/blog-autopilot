@@ -5,6 +5,7 @@ config.py — 앱 전체에서 쓰는 상수·설정값
 - Settings: 사이드바에서 고른 키·모델·모드를 한 묶음으로 전달
 """
 from dataclasses import dataclass
+from datetime import date
 
 import streamlit as st
 
@@ -105,6 +106,10 @@ DISCLOSURE = "본 포스팅은 업체로부터 제품(서비스)을 무상으로
 STATUSES = ["방문 예정", "초안", "사진 넣는 중", "발행 완료", "수정 필요"]
 
 
+# 상단 화면 이동 메뉴 (순서 = 화면 순서)
+PAGES = ["🔥 주제 발굴", "✍️ 방문 후기", "📚 정보성 글", "🗂 보관함", "📅 시즌 캘린더", "📌 운영 가이드"]
+PAGE_DISCOVER, PAGE_REVIEW, PAGE_INFO, PAGE_ARCHIVE, PAGE_CALENDAR, PAGE_GUIDE = PAGES
+
 SEASON_EVENTS = [  # (월, 일, 이름, 키워드) — 날짜가 매년 같은 날만
     (1, 1, "신정·새해", ["신년 모임 장소", "새해 브런치"]),
     (2, 14, "발렌타인데이", ["발렌타인 디저트", "데이트 맛집"]),
@@ -124,9 +129,38 @@ SEASON_EVENTS = [  # (월, 일, 이름, 키워드) — 날짜가 매년 같은 �
 ]
 
 
-DEFAULT_BLOG_ID = "noori_world"
+def default_blog_id() -> str:
+    """내 블로그 ID 기본값 — Secrets의 BLOG_ID (없으면 빈칸: 사이드바에서 입력)"""
+    return secret("BLOG_ID", "")
+
+
+def default_blog_name() -> str:
+    """카드·워터마크에 보일 이름 기본값 — Secrets의 BLOG_NAME (없으면 '내 블로그')"""
+    return secret("BLOG_NAME", "") or "내 블로그"
 SECRET_KEYS_HINT = ("APP_PASSWORD", "SEARCHAD_CUSTOMER_ID", "NAVER_CLIENT_ID", "GEMINI_API_KEY",
                     "BLOG_ID", "DATA_REPO", "GITHUB_TOKEN")
+
+
+# 음력·절기 행사 (해마다 양력 날짜가 바뀌어요) — 우주항공청 월력요항·한국천문연구원 달력자료 기준
+# (날짜, 이름, 키워드)  ※ 2029년 이후는 표에 추가해 주세요
+LUNAR_SEASON_EVENTS = [
+    (date(2026, 2, 17), "설날", ["설 연휴 문 여는 식당", "설 선물세트", "명절 음식 포장"]),
+    (date(2026, 7, 15), "초복", ["삼계탕 맛집", "초복 보양식"]),
+    (date(2026, 7, 25), "중복", ["장어 맛집", "중복 보양식"]),
+    (date(2026, 8, 14), "말복", ["말복 보양식", "민어 맛집"]),
+    (date(2026, 9, 25), "추석", ["추석 연휴 문 여는 식당", "추석 선물세트", "송편 맛집"]),
+    (date(2027, 2, 7), "설날", ["설 연휴 문 여는 식당", "설 선물세트", "명절 음식 포장"]),
+    (date(2027, 7, 20), "초복", ["삼계탕 맛집", "초복 보양식"]),
+    (date(2027, 7, 30), "중복", ["장어 맛집", "중복 보양식"]),
+    (date(2027, 8, 9), "말복", ["말복 보양식", "민어 맛집"]),
+    (date(2027, 9, 15), "추석", ["추석 연휴 문 여는 식당", "추석 선물세트", "송편 맛집"]),
+    (date(2028, 1, 27), "설날", ["설 연휴 문 여는 식당", "설 선물세트", "명절 음식 포장"]),
+    (date(2028, 7, 14), "초복", ["삼계탕 맛집", "초복 보양식"]),
+    (date(2028, 7, 24), "중복", ["장어 맛집", "중복 보양식"]),
+    (date(2028, 8, 13), "말복", ["말복 보양식", "민어 맛집"]),
+    (date(2028, 10, 3), "추석", ["추석 연휴 문 여는 식당", "추석 선물세트", "송편 맛집"]),
+]
+LUNAR_YEARS = {d.year for d, _, _ in LUNAR_SEASON_EVENTS}
 
 
 # ════════════════════════════════════════════════════════════════
@@ -147,8 +181,8 @@ class Settings:
     img_key: str = ""
     img_model: str = IMAGE_MODELS[0]
     demo: bool = True
-    blog_id: str = DEFAULT_BLOG_ID
-    blog_name: str = "누리월드"          # 카드·썸네일·워터마크에 보이는 블로그 이름
+    blog_id: str = ""                    # 네이버 블로그 ID (사이드바 → Secrets BLOG_ID 순)
+    blog_name: str = "내 블로그"          # 카드·썸네일·워터마크에 보이는 블로그 이름
 
     @property
     def has_searchad(self) -> bool:
@@ -275,6 +309,19 @@ h4 {{ font-weight: 700; margin-top: 1.4rem; margin-bottom: .2rem; }}
 .np-card .d {{ color:{C['muted']}; font-size:.8rem; }}
 .np-status {{ display:flex; flex-direction:column; gap:6px; font-size:.88rem; }}
 .np-dot {{ display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:8px; }}
+
+/* 상단 화면 이동 메뉴: 알약 모양 · 좁은 화면에서는 줄바꿈 · 스크롤해도 위에 붙어 있음 */
+.st-key-navbar {{ position: sticky; top: 3.1rem; z-index: 50; background: {C['bg']}; padding: 6px 0 8px; }}
+.st-key-navbar [data-testid="stButtonGroup"], .st-key-navbar [data-baseweb="button-group"],
+.st-key-navbar div[role="radiogroup"] {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+.st-key-navbar [data-testid="stButtonGroup"] button, .st-key-navbar [data-baseweb="button-group"] button {{
+  border-radius: 999px !important; border: 1px solid {C['line']} !important; background: {C['sand']};
+  color: {C['muted']}; font-weight: 700; padding: 6px 16px; }}
+.st-key-navbar [data-testid="stButtonGroup"] button[aria-checked="true"],
+.st-key-navbar [data-testid="stButtonGroup"] button[kind*="Active"],
+.st-key-navbar [data-baseweb="button-group"] button[aria-checked="true"] {{
+  background: {C['surface']}; color: {C['accent']}; border-color: {C['accent']} !important;
+  box-shadow: 0 1px 3px rgba(59,47,39,.12); }}
 
 /* 구역 제목 (번호 + 제목 + 설명) */
 .np-sec {{ display:flex; align-items:baseline; gap:10px; margin:1.2rem 0 .5rem; padding-bottom:6px;

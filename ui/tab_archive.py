@@ -9,15 +9,15 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
-from config import C, STATUSES
-from domain.analyzer import rank_label, sponsor_deadlines, sponsor_value_by_month
-from services.naver_api import check_rank, my_recent_posts
+from config import C, PAGE_INFO, PAGE_REVIEW, STATUSES
+from domain.analyzer import MATCH_STATUSES, match_published, rank_label, sponsor_deadlines, sponsor_value_by_month
+from services.naver_api import blog_rss, check_rank, my_recent_posts
 from services.storage import (delete_draft, load_data, new_post_record, new_sponsor_record, normalize_data,
                               save_data, store_label, store_mode)
-from ui.components import SLOT_KW, badge_row, kpi_card
+from ui.components import SLOT_KW, badge_row, go_to, kpi_card
 
 
-SLOT_TAB = {"post": "✍️ 2. 방문 후기", "info_post": "📚 3. 정보성 글"}
+SLOT_TAB = {"post": PAGE_REVIEW, "info_post": PAGE_INFO}
 
 
 def _drafts_section(data: dict, cfg):
@@ -39,7 +39,7 @@ def _drafts_section(data: dict, cfg):
                     slot = d.get("slot", "post")
                     st.session_state[slot] = d.get("post", {})
                     st.session_state[SLOT_KW.get(slot, slot + "_kw")] = d.get("keyword", "")
-                    st.toast(f"불러왔어요! 위쪽 {SLOT_TAB.get(slot, '글쓰기')} 탭을 눌러주세요.")
+                    go_to(SLOT_TAB.get(slot, PAGE_REVIEW), toast="임시저장 원고를 불러왔어요 🕘")
             with c3:
                 if st.button("보관함에 저장", key=f"dr_keep_{d['id']}", width="stretch"):
                     data["posts"].insert(0, new_post_record(d.get("post", {}), d.get("keyword", ""), d.get("kind", "")))
@@ -170,6 +170,56 @@ def render(cfg):
     with k4:
         drafts = sum(1 for p_ in posts if p_["status"] in ("초안", "사진 넣는 중", "수정 필요"))
         kpi_card("손볼 글", f"{drafts}개", "초안·사진·수정 필요", key="box_k4")
+
+    # ── RSS 일괄 매칭: 발행한 글 주소 한 번에 채우기 ──
+    waiting = [p for p in data["posts"] if p.get("status") in MATCH_STATUSES and not p.get("url")]
+    mc1, mc2 = st.columns([1.3, 2])
+    with mc1:
+        do_match = st.button("🔄 최근 발행 글 RSS 일괄 매칭", width="stretch", key="rss_match",
+                             disabled=not (waiting and (cfg.blog_id or demo)),
+                             help="내 블로그 RSS 최신 글과 제목·키워드가 맞는 원고를 찾아 주소를 채우고 '발행 완료'로 바꿔요.")
+    with mc2:
+        st.caption(f"'초안·사진 넣는 중'인 글 {len(waiting)}개를 내 블로그 최근 글과 맞춰 봐요. "
+                   + ("" if cfg.blog_id or demo else "사이드바에 블로그 ID를 먼저 넣어 주세요."))
+    if do_match:
+        try:
+            if demo:
+                rss = [{"title": p.get("title", ""), "link": f"https://blog.naver.com/demo/{2240000000 + i}",
+                        "date": date.today().isoformat()} for i, p in enumerate(waiting[:3])]
+            else:
+                rss = blog_rss(cfg.blog_id)
+            st.session_state["rss_matches"] = match_published(data["posts"], rss)
+            if not st.session_state["rss_matches"]:
+                st.info(f"최근 글 {len(rss)}편 중 보관함 원고와 맞는 글을 못 찾았어요. 제목을 많이 바꿔 발행했다면 "
+                        "글마다 '🔎 내 블로그에서 주소 찾기'를 써 주세요.")
+        except Exception as e:
+            st.error(f"내 블로그 RSS를 못 가져왔어요: {e}")
+    matches = st.session_state.get("rss_matches") or []
+    if matches:
+        with st.container(border=True):
+            st.markdown(f"**발행된 것으로 보이는 글 {len(matches)}개** — 맞는 것만 체크하고 적용하세요.")
+            chosen = []
+            for i, m in enumerate(matches):
+                if st.checkbox(f"{m['title'][:30]}  ↔  {m['rss_title'][:30]}", value=True, key=f"rm_{m['post_id']}"):
+                    chosen.append(m)
+                st.caption(f"{m['why']} · {m['link']}")
+            a1, a2, _ = st.columns([1.2, 0.8, 2])
+            with a1:
+                if st.button(f"✅ {len(chosen)}개 발행 완료로 바꾸기", type="primary", key="rss_apply",
+                             disabled=not chosen, width="stretch"):
+                    by_id = {m["post_id"]: m for m in chosen}
+                    for p in data["posts"]:
+                        if p["id"] in by_id:
+                            p.update({"url": by_id[p["id"]]["link"], "status": "발행 완료",
+                                      "published": date.today().isoformat()})
+                    save_data(data)
+                    st.session_state.pop("rss_matches", None)
+                    st.toast(f"{len(chosen)}개 글을 발행 완료로 바꿨어요 🎉 이제 순위를 추적할 수 있어요.")
+                    st.rerun()
+            with a2:
+                if st.button("닫기", key="rss_cancel", width="stretch"):
+                    st.session_state.pop("rss_matches", None)
+                    st.rerun()
 
     # ── 순위 확인 ──
     last_dates = [r["date"] for p_ in published for r in p_["ranks"]]

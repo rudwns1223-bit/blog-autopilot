@@ -1,4 +1,4 @@
-# 블로그 오토파일럿 2.0 — 설계안 (Phase 1~3 완료)
+# 블로그 오토파일럿 2.1 — 설계안
 
 ## 1. 폴더 구조
 
@@ -20,6 +20,7 @@ blog-autopilot/
 │  └─ demo.py              데모 데이터
 ├─ ui/
 │  ├─ sidebar.py           키·모델 입력 → Settings 반환
+│  ├─ photo_board.py       📸 사진 보드 (유사컷·추천 컷·메모·대표 썸네일·보정·콜라주·가리기)
 │  ├─ components.py        지표 카드, 발행 준비도, 원고 결과 화면, 점수 올리기, 발행 도구, commit_post
 │  ├─ tab_discover.py      🔥 주제 발굴
 │  ├─ tab_review.py        ✍️ 방문 후기
@@ -27,9 +28,10 @@ blog-autopilot/
 │  ├─ tab_archive.py       🗂 보관함 (+ 자동 임시저장 복구)
 │  ├─ tab_calendar.py      📅 시즌 캘린더
 │  └─ tab_guide.py         📌 운영 가이드
-├─ assets/fonts/           나눔고딕 Bold·ExtraBold (OFL) — 카드 한글 폰트 1순위
+├─ assets/fonts/           나눔고딕 Bold·ExtraBold + 나눔손글씨 펜 (OFL) — 카드 한글 폰트
+├─ tests/                  pytest 단위 테스트 (외부 API 없음)
 ├─ .streamlit/config.toml  테마
-├─ requirements.txt (pillow-heif 추가) / packages.txt / secrets.toml.example
+├─ requirements.txt (버전 상한) / requirements-dev.txt (pytest) / packages.txt / secrets.toml.example / .gitignore
 ```
 
 **의존 방향**: `ui → domain → services → config` 한 방향만. 서비스 함수는 `cfg`(Settings)나 키를 인자로 받고 전역 변수를 읽지 않아요.
@@ -90,3 +92,20 @@ blog-autopilot/
 | ④ 조사 | 후보마다 블로그 상위 10개 글 작성일·제목·문서수 (5개씩 병렬) |
 | ⑤ 기회 점수 | 빈집 점수 55% + 경쟁 낮음(문서수÷검색량, 로그) 25% + 검색량(로그) 20%, 이유 문장·근거 표·CSV, 글쓰기 탭으로 바로 보내기 |
 | 화면 | 주제 발굴 탭 기본 화면: 쓰기 좋은 키워드 5개 카드(쉬운 이유 + 바로 쓰기 버튼), 숫자·근거는 '자세히 보기', 시드 방식은 '고급' 토글 |
+
+
+### v2.1 — 사진 반자동화 · 화면 이동 · 시즌 데이터 · 테스트
+| 항목 | 변경 내용 | 파일 |
+|---|---|---|
+| 유사컷 묶기 | dHash(9×8 흑백, 64비트) 해밍 거리 ≤ 6 **+ 평균 색 거리 ≤ 28 + 같은 방향**, 묶음 대표와만 비교(줄줄이 연결 없음). 묶음마다 FIND_EDGES 표준편차 × 해상도 보정이 가장 높은 1장 = `is_best` | services/media.py `dhash_bytes` `group_similar` `analyze_photos` |
+| 사진 보드 | `(이름, 크기, md5)` 캐시, 사진 지문별 세션 상태(사용·메모·가리기·대표), 처음엔 추천 컷만 선택, 다른 버튼의 변경은 `queue_board_changes`로 다음 실행에 반영 | ui/photo_board.py |
+| 보정 프리셋 | `원본 유지` / `실내 맛집 톤업`(1.07·1.06·1.09·따뜻하게·언샵) / `밝은 카페·디저트`(1.09·1.03·1.05·회색 기준 화이트밸런스 50%·언샵), Before/After, ZIP 전체·대표 썸네일에 적용 | services/media.py `apply_tone` `process_photo(tone_preset=…)` |
+| 콜라주 | `make_collage_2up(a, b, width=966, gap=12)` 3:4 가운데 자르기 → `collage_01.jpg`로 보드 편입, 원본 2장은 자동 해제 | services/media.py, ui/photo_board.py |
+| 메모 바인딩 | 프롬프트에 `[파일명 - 1줄 메모]` 목록 + 파일명 정확히 쓰기·메모 외 맛 평가 금지 | domain/prompts.py `build_user_prompt(photo_notes=…)` |
+| 대표 썸네일 | ⭐ 사진(보정 적용) + 1순위 제목 → `make_magazine_thumbnail`, ZIP `00_대표썸네일.png` | ui/tab_review.py `review_thumbnail`, services/media.py `photos_zip(extra_files=…)` |
+| 가리기 | 아래 30% GaussianBlur, 영수증 읽기의 근거 사진은 자동으로 켬 | services/media.py `blur_bottom_area` |
+| 화면 이동 | `st.session_state["active_page"]` + `st.segmented_control`(없으면 radio) 알약 메뉴, `ui.components.go_to(화면, 키워드)`. 모든 화면을 그리고 안 보이는 화면은 CSS로 숨김 → 입력·업로드 유지, flex-wrap·sticky | app.py, config.py `PAGES`, ui/components.py |
+| 보안·설정 | hero `html.escape`, 블로그 ID·이름 기본값은 `default_blog_id()`/`default_blog_name()`(Secrets → 사이드바). `set_cfg`/`get_cfg`는 공용 컴포넌트·유사 문장 검사가 쓰고 있어 유지 | app.py, config.py, ui/sidebar.py |
+| 음력·절기 | `LUNAR_SEASON_EVENTS` 2026~2028 설날·추석·초복·중복·말복(우주항공청 월력요항·한국천문연구원 기준), 표가 있는 해는 대략 복날 항목 제외 | config.py, domain/analyzer.py `upcoming_events` |
+| 발행 편의 | 📍 상호명+주소 복사, 🔄 RSS 일괄 매칭(제목 같음 > 키워드 포함 > 제목 단어 50%↑, 1:1) → URL·발행 완료 | ui/components.py, domain/analyzer.py `match_published`, ui/tab_archive.py |
+| 테스트 | `tests/test_core.py` 20개 (parser·analyzer·media) | tests/ |

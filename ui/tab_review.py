@@ -14,9 +14,10 @@ from domain.demo import DEMO_QUESTIONS, demo_post
 from domain.parser import parse_post
 from domain.prompts import REVIEW_PROMPT, build_user_prompt
 from domain.writer import extract_receipt, extract_sponsor_rules, interview_questions, receipt_to_fields, write_post
-from services.media import HEIF_OK, PHOTO_TYPES, is_heic, prepare_images, sort_by_shot_time
+from services.media import PHOTO_TYPES, make_magazine_thumbnail, prepare_images, process_photo
 from services.naver_api import blog_search, naver_local
 from services.storage import load_data
+from ui.photo_board import photo_board, queue_board_changes
 from ui.components import (autosave_note, commit_post, current_style, finishing_tools, related_links_box,
                            score_up_tools, show_meta, show_polish_button, show_post, title_panel)
 
@@ -100,6 +101,29 @@ def _crm_fields() -> dict:
             "post_due": post_due.isoformat() if post_due else "", "benefit_value": int(value or 0),
             "crm_id": crm_id or ""}
 
+def review_thumbnail(post: dict, kw: str, board: dict, cfg):
+    """⭐ 대표 썸네일 사진(보정 프리셋 적용) + 1순위 제목 → 매거진 썸네일. ZIP에 00_대표썸네일.png로 들어가요"""
+    st.markdown("#### 🖼️ 대표 썸네일")
+    src = board.get("thumb")
+    titles = post.get("제목목록") or [kw]
+    c1, c2 = st.columns([1.4, 1])
+    with c1:
+        t_title = st.selectbox("썸네일 제목 (1순위 제목이 기본)", titles[:5], key="rv_thumb_title")
+        t_text = st.text_input("썸네일에 들어갈 글자 (짧을수록 좋아요)", t_title, key=f"rv_thumb_txt_{t_title}")
+        badge = st.text_input("작은 배지", f"{kw.split()[0] if kw else ''} 방문 후기".strip(), key="rv_thumb_badge")
+    bg = None
+    if src is not None:
+        bg, _ = process_photo(src.getvalue(), src.name, False, 1600, "", board.get("tone", "원본 유지"))
+    png = make_magazine_thumbnail(t_text, bg, badge=badge, watermark=cfg.blog_name)
+    with c2:
+        st.image(png, width="stretch",
+                 caption=f"배경: {src.name if src is not None else '사진 없음(그라데이션)'} · 보정: {board.get('tone')}")
+    if src is None:
+        st.caption("사진 보드에서 '⭐ 대표로'를 누르면 그 사진이 배경이 돼요.")
+    st.download_button("⬇️ 대표 썸네일 PNG", png, f"{kw.replace(' ', '_')}_대표썸네일.png", "image/png",
+                       key="rv_thumb_dl")
+    return png
+
 def render(cfg):
     demo, has_ai, has_naver = cfg.demo, cfg.has_ai, cfg.has_naver
     provider, nv_id, nv_sec, nv_kind = cfg.provider, cfg.nv_id, cfg.nv_sec, cfg.nv_kind
@@ -120,30 +144,30 @@ def render(cfg):
             target_label = st.selectbox("분량 (공백 제외)", list(REVIEW_TARGETS.keys()), index=1)
         lo, hi = REVIEW_TARGETS[target_label]
 
-        # ── 사진 ──
-        files = st.file_uploader("📷 이번에 찍은 사진 (여러 장, 메뉴판·영수증 사진도 좋아요 · 아이폰 HEIC 가능)",
-                                 type=PHOTO_TYPES, accept_multiple_files=True)
-        if files:
-            heic_n = sum(1 for f in files if is_heic(f.name))
-            if heic_n and not HEIF_OK:
-                st.warning(f"HEIC 사진 {heic_n}장을 열 수 있는 도구(pillow-heif)가 설치되지 않았어요. "
-                           "requirements.txt에 `pillow-heif`를 넣고 앱을 Reboot 하거나, 아이폰에서 JPG로 내보내 주세요.")
-            if st.toggle("📅 촬영 시각순으로 정렬", value=True, key="sort_shot",
-                         help="사진 속 촬영 시각(EXIF) 순서대로 원고 흐름을 잡아요. 시각이 없는 사진은 맨 뒤로 가요."):
-                files, no_time = sort_by_shot_time(files)
-                if no_time:
-                    st.caption(f"촬영 시각이 없는 사진 {no_time}장은 올린 순서대로 맨 뒤에 뒀어요 (캡처·편집본은 시각이 지워져 있어요).")
-        photo_names = [f.name for f in files] if files else []
-        if files:
-            st.caption(f"{len(files)}장 · " + ("Gemini·Claude는 사진을 직접 보고 써요 (메뉴판 가격도 읽어요)."
-                                              if provider != "Groq" else
-                                              "Groq는 사진을 볼 수 없어서 파일명 순서대로 자리만 잡아요. 사진을 읽게 하려면 Gemini를 고르세요."))
+        # ── 사진 → 사진 보드 (유사컷 묶기 · 추천 컷 · 메모 · 대표 썸네일 · 보정 · 콜라주) ──
+        uploads = st.file_uploader("📷 이번에 찍은 사진 (여러 장, 메뉴판·영수증 사진도 좋아요 · 아이폰 HEIC 가능)",
+                                   type=PHOTO_TYPES, accept_multiple_files=True, key="photo_up")
+        board = photo_board(uploads, sort_by_time=st.session_state.get("sort_shot", True))
+        all_photos = board["all"]                     # 콜라주 포함 전체 (ZIP에는 전부, 안 쓴 사진은 99_후보)
+        files = board["selected"]                     # 원고·AI에 쓰는 사진
+        if all_photos:
+            st.toggle("📅 촬영 시각순으로 정렬", value=True, key="sort_shot",
+                      help="사진 속 촬영 시각(EXIF) 순서대로 원고 흐름을 잡아요. 시각이 없는 사진은 맨 뒤로 가요.")
+            if board["no_time"]:
+                st.caption(f"촬영 시각이 없는 사진 {board['no_time']}장은 올린 순서대로 맨 뒤에 뒀어요 "
+                           "(캡처·편집본은 시각이 지워져 있어요).")
+        photo_names = [f.name for f in files]
+        photo_notes = board["notes"]
+        if all_photos:
+            st.caption(f"원고에 쓸 사진 {len(files)}장 · " + ("Gemini·Claude는 사진을 직접 보고 써요 (메뉴판 가격도 읽어요)."
+                                                        if provider != "Groq" else
+                                                        "Groq는 사진을 볼 수 없어서 파일명·메모 순서대로 자리만 잡아요."))
             photos = len(files)
         else:
             photos = st.slider("사진 없이 쓸 때: 올릴 사진 장수", 5, 30, 12)
 
         # ── 영수증·메뉴판에서 가게 정보 뽑기 ──
-        if files:
+        if all_photos:
             do_receipt = st.button("🧾 영수증·메뉴판에서 가게 정보 채우기", width="stretch", key="receipt_btn",
                                    disabled=not (cfg.can_see_photos or demo),
                                    help="사진 중 영수증·메뉴판·간판을 AI가 읽어 가게 이름, 먹은 메뉴와 가격, 총액을 채워요. "
@@ -155,15 +179,19 @@ def render(cfg):
                     if demo or not has_ai:
                         info = {"가게이름": "데모돈까스 공릉점", "먹은메뉴": [{"이름": "등심돈까스", "가격": "12,000원", "수량": 2},
                                                                     {"이름": "치즈돈까스", "가격": "13,500원", "수량": 1}],
-                                "총결제금액": "37,500원", "근거사진": [files[0].name]}
+                                "총결제금액": "37,500원", "근거사진": [all_photos[0].name]}
                     else:
                         with st.spinner("사진 속 영수증·메뉴판을 읽는 중..."):
-                            info = extract_receipt(cfg, prepare_images(files))
+                            info = extract_receipt(cfg, prepare_images(all_photos))
                     cur = {k: st.session_state.get(k, "") for k in ("f_shop", "f_menu", "f_addr", "f_tel", "f_hours")}
                     fields = receipt_to_fields(info, cur)
                     st.session_state["_receipt_info"] = info
-                    if fields:
-                        st.session_state["_pending_shop"] = fields
+                    receipt_shots = [n for n in (info.get("근거사진") or []) if n in {f.name for f in all_photos}]
+                    if receipt_shots:                 # 영수증 사진은 발행할 때 아래 결제정보를 가려 둬요
+                        queue_board_changes({n: {"blur": True} for n in receipt_shots})
+                    if fields or receipt_shots:
+                        if fields:
+                            st.session_state["_pending_shop"] = fields
                         st.rerun()
                     else:
                         st.info("영수증·메뉴판 글자를 찾지 못했어요. 글자가 잘 보이게 찍은 사진을 함께 올려 주세요.")
@@ -309,7 +337,9 @@ def render(cfg):
                 "영업시간": hours, "메뉴/가격": menu, "주차/웨이팅": park, "동행/목적": who}
         evidence = ("[가게 정보]\n" + "\n".join(f"{k}: {v}" for k, v in info.items() if v.strip()) +
                     f"\n\n[메모와 인터뷰]\n{full_memo or '(없음)'}" +
-                    (f"\n\n[사진 파일명]\n{', '.join(photo_names)}" if photo_names else ""))
+                    ("\n\n[사진 파일명 - 1줄 메모]\n" + "\n".join(
+                        f"[{n} - {photo_notes[n]}]" if photo_notes.get(n) else f"[{n}]" for n in photo_names)
+                     if photo_names else ""))
         images = prepare_images(files) if (files and provider != "Groq") else None
         if gen:
             if body_len(full_memo) < 60 and not files and not demo:
@@ -323,7 +353,8 @@ def render(cfg):
                     else:
                         up = build_user_prompt(kw, sub_kws, post_type, info, full_memo, photos,
                                                _competitors(kw, cfg, fetch=True),
-                                               style, guide, photo_names, can_see_photos=bool(images))
+                                               style, guide, photo_names, can_see_photos=bool(images),
+                                               photo_notes=photo_notes)
                         sp = st.session_state.get("_sponsor_active")
                         if sp:
                             up += ("\n\n[체험단 원고 조건 — 반드시 지킬 것]\n"
@@ -386,9 +417,12 @@ def render(cfg):
             if post.get("차별화포인트"):
                 with st.expander("💡 상위 글과 다른 점"):
                     st.markdown(post["차별화포인트"])
+            thumb_png = review_thumbnail(post, pkw, board, cfg)
             sp_now = st.session_state.get("_sponsor_active")
-            finishing_tools(post, pkw, "review", "방문 후기", files,
-                            {"sponsor": bool(sp_now), **((sp_now or {}).get("crm") or {})})
+            finishing_tools(post, pkw, "review", "방문 후기", all_photos,
+                            {"sponsor": bool(sp_now), **((sp_now or {}).get("crm") or {})},
+                            board={"tone": board["tone"], "blur": board["blur"],
+                                   "extra": [("00_대표썸네일.png", thumb_png)] if thumb_png else []})
             if q["직접 채울 빈칸"]:
                 with st.expander(f"✍️ 발행 전 채울 빈칸 {len(q['직접 채울 빈칸'])}곳"):
                     for i, b in enumerate(q["직접 채울 빈칸"]):

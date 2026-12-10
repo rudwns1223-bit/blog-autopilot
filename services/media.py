@@ -441,11 +441,14 @@ def sort_by_shot_time(files) -> tuple:
     return [f for _, _, f in sorted(stamped, key=lambda x: (x[0], x[1]))], missing
 
 
-def process_photo(data: bytes, name: str, strip_gps: bool = True, width: int = 0, watermark: str = "") -> tuple:
+def process_photo(data: bytes, name: str, strip_gps: bool = True, width: int = 0, watermark: str = "",
+                  tone_preset: str = "원본 유지", blur_bottom: bool = False) -> tuple:
     """발행용 사진 1장 → (bytes, 확장자). 옵션이 하나도 없고 HEIC가 아니면 원본 그대로.
-    strip_gps: 위치(GPS) 정보 삭제 · width: 가로 폭 맞춤(작은 사진은 키우지 않음) · watermark: 우측 하단 반투명 글자"""
+    strip_gps: 위치(GPS) 정보 삭제 · width: 가로 폭 맞춤(작은 사진은 키우지 않음) · watermark: 우측 하단 반투명 글자
+    tone_preset: 보정 프리셋(TONE_PRESETS) · blur_bottom: 아래 30% 흐리게(영수증 결제정보 가리기)"""
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else "jpg"
-    if not (strip_gps or width or watermark or is_heic(name)):
+    toned = tone_preset not in ("", None, "원본 유지")
+    if not (strip_gps or width or watermark or is_heic(name) or toned or blur_bottom):
         return data, ext
     from PIL import Image, ImageDraw, ImageOps
     try:
@@ -462,6 +465,13 @@ def process_photo(data: bytes, name: str, strip_gps: bool = True, width: int = 0
     im = im.convert("RGBA" if keep_alpha else "RGB")
     if width and im.width > width:
         im = im.resize((width, round(im.height * width / im.width)), Image.LANCZOS)
+    if toned:
+        alpha = im.getchannel("A") if keep_alpha else None
+        im = apply_tone(im.convert("RGB"), tone_preset)
+        if alpha:
+            im.putalpha(alpha)
+    if blur_bottom:
+        im = blur_bottom_area(im)
     if watermark:
         layer = Image.new("RGBA", im.size, (0, 0, 0, 0))
         d = ImageDraw.Draw(layer)
@@ -483,34 +493,41 @@ def process_photo(data: bytes, name: str, strip_gps: bool = True, width: int = 0
 
 
 @st.cache_data(show_spinner=False, max_entries=16)
-def _zip_photos(blobs: tuple, order: tuple, strip_gps: bool = False, width: int = 0, watermark: str = "") -> tuple:
+def _zip_photos(blobs: tuple, order: tuple, strip_gps: bool = False, width: int = 0, watermark: str = "",
+                tone_preset: str = "원본 유지", blur_names: tuple = (), extra_files: tuple = ()) -> tuple:
     by_name = dict(blobs)
+    blur = set(blur_names)
     buf = io.BytesIO()
     mapping = {}
     used = set()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for fname, data in extra_files:                 # 00_대표썸네일.png 같은 덧붙일 파일
+            z.writestr(fname, data)
         for n, orig, desc in order:
             if orig not in by_name or orig in used:
                 continue
-            data, ext = process_photo(by_name[orig], orig, strip_gps, width, watermark)
+            data, ext = process_photo(by_name[orig], orig, strip_gps, width, watermark, tone_preset, orig in blur)
             new = f"{n:02d}_{safe_name(desc)}.{ext}"
             z.writestr(new, data)
             mapping[orig] = new
             used.add(orig)
         for name, raw in blobs:
             if name not in mapping:
-                data, ext = process_photo(raw, name, strip_gps, width, watermark)
+                data, ext = process_photo(raw, name, strip_gps, width, watermark, tone_preset, name in blur)
                 stem = name.rsplit(".", 1)[0]
                 z.writestr(f"99_후보_{stem}.{ext}", data)
     return buf.getvalue(), mapping
 
 
-def photos_zip(files, order: list, strip_gps: bool = False, width: int = 0, watermark: str = "") -> tuple:
+def photos_zip(files, order: list, strip_gps: bool = False, width: int = 0, watermark: str = "",
+               tone_preset: str = "원본 유지", blur_names=(), extra_files=()) -> tuple:
     """원고 순서대로 01_설명.jpg … 로 이름을 바꾼 ZIP. 본문에 안 쓴 사진은 99_후보_원래이름
     order = [(번호, 원래 파일명, 설명)] (domain.parser.photo_order 결과)
-    옵션: strip_gps(GPS 삭제) · width(가로 폭, 0이면 그대로) · watermark(우측 하단 글자, 빈칸이면 없음)"""
+    옵션: strip_gps(GPS 삭제) · width(가로 폭, 0이면 그대로) · watermark(우측 하단 글자, 빈칸이면 없음)
+          tone_preset(보정 프리셋, 모든 사진에) · blur_names(아래 30% 가릴 사진 이름) · extra_files([(파일명, bytes)])"""
     blobs = tuple((f.name, f.getvalue()) for f in files)
-    return _zip_photos(blobs, tuple(tuple(o) for o in order), strip_gps, width, watermark)
+    return _zip_photos(blobs, tuple(tuple(o) for o in order), strip_gps, width, watermark, tone_preset,
+                       tuple(sorted(blur_names)), tuple(tuple(x) for x in extra_files))
 
 
 def cards_zip(cards: list) -> bytes:
@@ -520,3 +537,206 @@ def cards_zip(cards: list) -> bytes:
         for i, (label, png) in enumerate(cards, 1):
             z.writestr(f"{i:02d}_{safe_name(label)}.png", png)
     return zb.getvalue()
+
+
+# ════════════════════════════════════════════════════════════════
+# v2.1 사진 반자동화 — 유사컷 묶기 · 선명한 컷 고르기 · 보정 · 가리기 · 콜라주
+# (OpenCV 없이 Pillow만 · 같은 사진은 (이름, 크기, md5)로 캐시)
+# ════════════════════════════════════════════════════════════════
+class PhotoItem:
+    """업로드 파일처럼 .name / .getvalue()를 가진 사진 (콜라주처럼 앱이 만든 사진에도 써요)"""
+
+    def __init__(self, name: str, data: bytes):
+        self.name = name
+        self._data = data
+        self.size = len(data)
+
+    def getvalue(self) -> bytes:
+        return self._data
+
+
+SIMILAR_HAMMING = 6                     # dHash 해밍 거리 6 이하 = 같은 장면(연사·유사컷)
+TONE_PRESETS = ["원본 유지", "실내 맛집 톤업", "밝은 카페·디저트"]
+
+
+def dhash_bytes(data: bytes, hash_size: int = 8) -> int:
+    """dHash: 9×8 흑백으로 줄인 뒤 옆 픽셀보다 밝은지로 64비트 지문 (자르기·밝기 변화에 강해요)"""
+    from PIL import Image, ImageOps
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("L").resize(
+        (hash_size + 1, hash_size), Image.LANCZOS)
+    px = im.tobytes()                                   # 흑백(L) 1바이트 = 1픽셀
+    bits = 0
+    for row in range(hash_size):
+        for col in range(hash_size):
+            left = px[row * (hash_size + 1) + col]
+            right = px[row * (hash_size + 1) + col + 1]
+            bits = (bits << 1) | (1 if left > right else 0)
+    return bits
+
+
+def hamming(a: int, b: int) -> int:
+    return bin(a ^ b).count("1")
+
+
+def sharpness_bytes(data: bytes) -> float:
+    """선명도 점수: 긴 변 512px 흑백 → FIND_EDGES 표준편차 × 해상도 보정 (흔들린 사진일수록 낮아요)"""
+    from PIL import Image, ImageFilter, ImageOps, ImageStat
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    w, h = im.size
+    g = im.convert("L")
+    g.thumbnail((512, 512))
+    edge = ImageStat.Stat(g.filter(ImageFilter.FIND_EDGES)).stddev[0]
+    return round(edge * min(1.5, ((w * h) / 1_000_000) ** 0.25), 3)
+
+
+def color_signature(data: bytes) -> tuple:
+    """(평균 R, G, B, 가로÷세로) — dHash는 밝기만 보니까, 색·방향이 다른 사진을 같은 묶음에 넣지 않게 함께 봐요"""
+    from PIL import Image, ImageOps, ImageStat
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+    w, h = im.size
+    small = im.convert("RGB")
+    small.thumbnail((64, 64))
+    r, g, b = ImageStat.Stat(small).mean
+    return round(r, 1), round(g, 1), round(b, 1), round(w / max(h, 1), 3)
+
+
+@st.cache_data(show_spinner=False, max_entries=512)
+def _photo_sig(name: str, size: int, digest: str, _data: bytes) -> tuple:
+    try:
+        return dhash_bytes(_data), sharpness_bytes(_data), color_signature(_data)
+    except Exception:
+        return None, 0.0, None
+
+
+def _close_color(a, b, tol: float) -> bool:
+    if a is None or b is None:
+        return True
+    dist = sum((x - y) ** 2 for x, y in zip(a[:3], b[:3])) ** 0.5
+    same_side = abs(a[3] - b[3]) <= 0.12 * max(a[3], b[3])          # 세로·가로 방향이 같아야
+    return dist <= tol and same_side
+
+
+def group_similar(hashes: dict, threshold: int = SIMILAR_HAMMING, colors: dict = None, color_tol: float = 28.0) -> list:
+    """{이름: dHash} → [[이름, …], …]
+    올린 순서대로 보면서, 각 묶음의 첫 사진(대표)과 해밍 거리 threshold 이하이고 색·방향도 비슷하면 그 묶음에 넣어요.
+    (A~B, B~C처럼 줄줄이 이어 붙이지 않아서 다른 장면이 한 묶음으로 번지지 않아요)"""
+    colors = colors or {}
+    groups = []
+    for n, h in hashes.items():
+        if h is None:
+            continue
+        for g in groups:
+            rep = g[0]
+            if hamming(hashes[rep], h) <= threshold and _close_color(colors.get(rep), colors.get(n), color_tol):
+                g.append(n)
+                break
+        else:
+            groups.append([n])
+    return groups
+
+
+def analyze_photos(items: list) -> dict:
+    """사진 목록 → {이름: {"group_id": 유사컷 번호(혼자면 None), "is_best": 추천 컷인지, "sharp": 선명도}}
+    묶음마다 선명도(엣지 분산×해상도)가 가장 높은 1장이 is_best. 혼자인 사진은 그대로 is_best."""
+    sig = {}
+    for f in items:
+        data = f.getvalue()
+        sig[f.name] = _photo_sig(f.name, len(data), file_digest(data), data)
+    hashes = {n: v[0] for n, v in sig.items()}
+    colors = {n: v[2] for n, v in sig.items()}
+    out = {n: {"group_id": None, "is_best": True, "sharp": v[1]} for n, v in sig.items()}
+    gid = 0
+    for g in group_similar(hashes, colors=colors):
+        if len(g) < 2:
+            continue
+        gid += 1
+        best = max(g, key=lambda n: sig[n][1])
+        for n in g:
+            out[n].update({"group_id": gid, "is_best": n == best})
+    return out
+
+
+def apply_tone(im, preset: str):
+    """맛집 보정 프리셋 (PIL Image → PIL Image, RGB)
+    실내 맛집 톤업: 밝기 1.07 · 대비 1.06 · 채도 1.09 · 살짝 따뜻하게 · 약한 언샵
+    밝은 카페·디저트: 밝기 1.09 · 대비 1.03 · 채도 1.05 · 깔끔한 화이트밸런스 · 약한 언샵"""
+    from PIL import ImageEnhance, ImageFilter
+    if preset not in TONE_PRESETS[1:]:
+        return im
+    im = im.convert("RGB")
+    if preset == "실내 맛집 톤업":
+        b_, c_, s_ = 1.07, 1.06, 1.09
+        r, g, b = im.split()
+        r = r.point(lambda v: min(255, round(v * 1.035 + 2)))       # 은은하게 따뜻한 색
+        b = b.point(lambda v: round(v * 0.965))
+        from PIL import Image
+        im = Image.merge("RGB", (r, g, b))
+    else:
+        b_, c_, s_ = 1.09, 1.03, 1.05
+        from PIL import Image, ImageStat
+        means = ImageStat.Stat(im).mean
+        gray = sum(means) / 3
+        gains = [1 + 0.5 * (gray / m - 1) if m else 1 for m in means]   # 회색 기준 화이트밸런스를 절반만
+        im = Image.merge("RGB", [ch.point(lambda v, k=k: min(255, round(v * k))) for ch, k in zip(im.split(), gains)])
+    im = ImageEnhance.Brightness(im).enhance(b_)
+    im = ImageEnhance.Contrast(im).enhance(c_)
+    im = ImageEnhance.Color(im).enhance(s_)
+    return im.filter(ImageFilter.UnsharpMask(radius=1.2, percent=55, threshold=3))
+
+
+def blur_bottom_area(im, ratio: float = 0.30):
+    """아래 30%를 강하게 흐리게 (영수증 카드번호·결제정보 가리기)"""
+    from PIL import ImageFilter
+    w, h = im.size
+    top = int(h * (1 - ratio))
+    box = (0, top, w, h)
+    region = im.crop(box).filter(ImageFilter.GaussianBlur(max(12, w // 40)))
+    out = im.copy()
+    out.paste(region, box)
+    return out
+
+
+def _to_image(img):
+    from PIL import Image, ImageOps
+    if isinstance(img, (bytes, bytearray)):
+        img = Image.open(io.BytesIO(img))
+    return ImageOps.exif_transpose(img).convert("RGB")
+
+
+def make_collage_2up(img_a, img_b, width: int = 966, gap: int = 12, bg: str = "#FFFDF8") -> bytes:
+    """사진 2장 → 같은 높이(3:4 세로)로 가운데를 잘라 가로로 나란히 붙인 JPG 1장
+    전체 폭 = width, 사진 사이·바깥 여백 = gap. img_a/img_b는 bytes 또는 PIL Image."""
+    from PIL import Image, ImageOps
+    a, b = _to_image(img_a), _to_image(img_b)
+    cell_w = (width - 3 * gap) // 2
+    cell_h = round(cell_w * 4 / 3)
+    canvas = Image.new("RGB", (width, cell_h + 2 * gap), _hex(bg))
+    for i, im in enumerate((a, b)):
+        cell = ImageOps.fit(im, (cell_w, cell_h), method=Image.LANCZOS, centering=(0.5, 0.5))
+        canvas.paste(cell, (gap + i * (cell_w + gap), gap))
+    buf = io.BytesIO()
+    canvas.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+@st.cache_data(show_spinner=False, max_entries=512)
+def _thumb_jpeg(name: str, digest: str, _data: bytes, width: int, preset: str, blur: bool) -> bytes:
+    from PIL import Image, ImageOps
+    try:
+        im = ImageOps.exif_transpose(Image.open(io.BytesIO(_data))).convert("RGB")
+        im.thumbnail((width, width * 2))
+        if preset and preset != "원본 유지":
+            im = apply_tone(im, preset)
+        if blur:
+            im = blur_bottom_area(im)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=80)
+        return buf.getvalue()
+    except Exception:
+        return b""
+
+
+def thumb_jpeg(f, width: int = 360, preset: str = "원본 유지", blur: bool = False) -> bytes:
+    """사진 보드·Before/After용 작은 JPEG (HEIC도 JPEG으로). 같은 사진·설정은 캐시"""
+    data = f.getvalue()
+    return _thumb_jpeg(f.name, file_digest(data), data, width, preset, blur)

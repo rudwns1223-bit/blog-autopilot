@@ -6,6 +6,8 @@ domain/prompts.py — AI에게 보내는 모든 프롬프트 템플릿
 """
 from config import POST_TYPES
 
+NOORI_SAMPLE_OWNER = "noori_world"   # 아래 NOORI_STYLE_SAMPLE·NOORI_PAST_TEXT 원문의 주인 블로그 (유사 문장 검사용)
+
 SEED_SYSTEM = "너는 네이버 키워드 분석가야. 쉼표로 구분된 키워드만 출력해."
 
 
@@ -167,7 +169,7 @@ NOORI_PAST_TEXT = """가정식 분위기로 맛도 좋은 이 곳. 바로 만나
 
 
 def build_user_prompt(kw, sub_kws, post_type, info, memo, photos, competitors, style="", guide="",
-                      photo_names=None, can_see_photos=False):
+                      photo_names=None, can_see_photos=False, photo_notes=None):
     comp = "\n".join(f"- {c['title']} — {c.get('desc', '')[:120]}" for c in competitors[:10]) or "- (없음)"
     info_lines = "\n".join(f"- {k}: {v}" for k, v in info.items() if v.strip()) or "- (입력 없음)"
     style_block = ""
@@ -176,7 +178,11 @@ def build_user_prompt(kw, sub_kws, post_type, info, memo, photos, competitors, s
     # 예전 글 원문(말투 샘플)은 보내지 않는다 — 문장 복사(유사문서) 방지
     if photo_names:
         how = "첨부된 사진을 직접 보고" if can_see_photos else "사진 내용은 볼 수 없으니 파일명 순서대로"
-        photo_block = f"사진 {len(photo_names)}장 ({how} 배치): " + ", ".join(photo_names)
+        notes = photo_notes or {}
+        listed = "\n".join(f"[{n} - {notes[n]}]" if notes.get(n) else f"[{n}]" for n in photo_names)
+        photo_block = (f"사진 {len(photo_names)}장 ({how} 배치) — [사진 파일명 - 1줄 메모]:\n{listed}\n"
+                       "- 사진 표시는 [📷 사진: 파일명 - 설명] 형식으로, 파일명은 위 목록 그대로 정확히 써라.\n"
+                       "- 메모가 있는 사진은 그 메모를 설명과 주변 문단에 살려라. 메모에 없는 맛 평가는 지어내지 마라.")
     else:
         photo_block = f"사진 장수: {photos}장 (첨부 없음)"
     return f"""메인 키워드: {kw}

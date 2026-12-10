@@ -10,9 +10,9 @@ import math
 import re
 from datetime import date, datetime, timedelta
 
-from config import AI_TONE_PATTERNS, DEFAULT_BLOG_ID, SEASON_EVENTS, get_cfg, secret
+from config import AI_TONE_PATTERNS, LUNAR_SEASON_EVENTS, LUNAR_YEARS, SEASON_EVENTS, get_cfg, secret
 from domain.parser import CITE_RE
-from domain.prompts import NOORI_PAST_TEXT, NOORI_STYLE_SAMPLE
+from domain.prompts import NOORI_PAST_TEXT, NOORI_SAMPLE_OWNER, NOORI_STYLE_SAMPLE
 from services.naver_api import my_recent_posts
 from services.storage import load_data
 
@@ -64,7 +64,7 @@ def reference_docs(blog_id: str = None) -> tuple:
     docs = []
     if secret("MY_STYLE_SAMPLE"):
         docs.append(("내 말투 샘플", secret("MY_STYLE_SAMPLE")))
-    if blog_id == DEFAULT_BLOG_ID:                      # 누리 블로그의 예전 글 원문 (AI에게는 보내지 않음)
+    if blog_id == NOORI_SAMPLE_OWNER:                   # 이 블로그의 예전 글 원문 (AI에게는 보내지 않음)
         docs += [("예전 글 · 유키가츠&텐동", NOORI_STYLE_SAMPLE), ("예전 글 · 가정식", NOORI_PAST_TEXT)]
     try:
         for p in load_data().get("posts", []):
@@ -289,13 +289,20 @@ def rank_label(ranks: list) -> tuple:
 
 
 def upcoming_events(today: date, weeks: int = 10) -> list:
-    out = []
+    """앞으로 n주 안의 시즌 행사 — 매년 같은 날(SEASON_EVENTS) + 음력·절기(LUNAR_SEASON_EVENTS: 설날·추석·삼복)
+    권장 작성 시기 = 행사 3주 전 ~ 1주 전"""
+    raw = []
     for y in (today.year, today.year + 1):
         for m, d, name, kws in SEASON_EVENTS:
-            ev = date(y, m, d)
-            start, end = ev - timedelta(days=21), ev - timedelta(days=7)
-            if today - timedelta(days=7) <= ev <= today + timedelta(weeks=weeks):
-                out.append({"date": ev, "start": start, "end": end, "name": name, "kws": kws})
+            if name.startswith("복날") and y in LUNAR_YEARS:      # 실제 복날 날짜가 표에 있으면 대략 날짜는 빼요
+                continue
+            raw.append((date(y, m, d), name, kws))
+    raw += [(d, name, kws) for d, name, kws in LUNAR_SEASON_EVENTS]
+    out = []
+    for ev, name, kws in raw:
+        if today - timedelta(days=7) <= ev <= today + timedelta(weeks=weeks):
+            out.append({"date": ev, "start": ev - timedelta(days=21), "end": ev - timedelta(days=7),
+                        "name": name, "kws": kws})
     return sorted(out, key=lambda e: e["date"])
 
 
@@ -550,3 +557,54 @@ def mobile_readability(body: str) -> dict:
     long_paras = [p for p in paras if lines_of(p) >= 6]
     return {"문단 수": len(paras), "평균 줄 수": round(sum(lines_of(p) for p in paras) / max(len(paras), 1), 1),
             "긴 문단": long_paras, "예상 화면 수": max(1, math.ceil(total_lines / MOBILE_LINES_PER_SCREEN))}
+
+
+# ════════════════════════════════════════════════════════════════
+# v2.1 — 발행 글 RSS 일괄 매칭
+# ════════════════════════════════════════════════════════════════
+MATCH_STATUSES = ("초안", "사진 넣는 중")
+
+
+def _norm_tokens(text: str) -> set:
+    return {t for t in re.split(r"[\s,·|/()\[\]!?.~#:'\"<>-]+", (text or "").lower()) if len(t) >= 2}
+
+
+def match_published(posts: list, rss: list) -> list:
+    """'초안·사진 넣는 중'인 보관함 글 ↔ 내 블로그 RSS 최신 글 짝 찾기
+    → [{post_id, title, rss_title, link, why}] (글 하나에 RSS 하나, 점수 높은 순으로 겹치지 않게)
+    기준: 메인 키워드가 RSS 제목에 그대로 있으면 확실, 아니면 제목 단어가 절반 이상 겹칠 때"""
+    linked = {p.get("url") for p in posts if p.get("url")}
+    cands = []
+    for p in posts:
+        if p.get("status") not in MATCH_STATUSES or p.get("url"):
+            continue
+        kw_ns = (p.get("keyword") or "").replace(" ", "").lower()
+        titles = [p.get("title", "")] + list(p.get("titles") or [])
+        for r in rss:
+            if not r.get("link") or r["link"] in linked:
+                continue
+            rt = r.get("title", "")
+            rt_ns = rt.replace(" ", "").lower()
+            best_j = 0.0
+            for t in titles:
+                a, b = _norm_tokens(t), _norm_tokens(rt)
+                if a and b:
+                    best_j = max(best_j, len(a & b) / len(a | b))
+            if any(t and t.replace(" ", "").lower() == rt_ns for t in titles):
+                score, why = 3.0, "제목이 같아요"
+            elif kw_ns and kw_ns in rt_ns:
+                score, why = 2.0 + best_j, f"키워드 '{p.get('keyword')}'가 제목에 있어요"
+            elif best_j >= 0.5:
+                score, why = 1.0 + best_j, f"제목 단어가 {round(best_j * 100)}% 겹쳐요"
+            else:
+                continue
+            cands.append((score, p, r, why))
+    out, used_p, used_r = [], set(), set()
+    for score, p, r, why in sorted(cands, key=lambda x: -x[0]):
+        if p["id"] in used_p or r["link"] in used_r:
+            continue
+        used_p.add(p["id"])
+        used_r.add(r["link"])
+        out.append({"post_id": p["id"], "title": p.get("title", ""), "rss_title": r.get("title", ""),
+                    "link": r["link"], "why": why})
+    return out

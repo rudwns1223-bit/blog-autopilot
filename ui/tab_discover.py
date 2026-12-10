@@ -11,14 +11,14 @@ import pandas as pd
 import requests
 import streamlit as st
 
-from config import C, CATEGORY_SEEDS
+from config import C, CATEGORY_SEEDS, PAGE_INFO, PAGE_REVIEW
 from domain.analyzer import (VACANCY_EMPTY, VACANCY_MID, already_written, build_seeds, score_row, season_words,
                              split_region, used_keywords, vacancy_label, vacancy_stats)
 from domain.demo import DEMO_TRENDS, demo_keywords
 from domain.hunter import hunt
 from domain.writer import suggest_seeds
 from services.naver_api import blog_stats_parallel, datalab_growth, google_trends_kr, searchad_related
-from ui.components import badge_row, kpi_card
+from ui.components import badge_row, go_to, kpi_card
 
 
 class EmptyResult(Exception):
@@ -138,14 +138,10 @@ def _hunter_section(cfg):
             b1, b2, _ = st.columns([1, 1, 1.2])
             with b1:
                 if st.button("✍️ 방문 후기로 쓰기", key=f"hunt_rv_{i}", width="stretch"):
-                    st.session_state["_pending_kw"] = r["키워드"]
-                    st.toast(f"'{r['키워드']}' 넣었어요 → 위쪽 ✍️ 2. 방문 후기 탭을 눌러주세요")
-                    st.rerun()
+                    go_to(PAGE_REVIEW, r["키워드"], f"'{r['키워드']}'로 방문 후기를 써요 ✍️")
             with b2:
                 if st.button("📚 정보성 글로 쓰기", key=f"hunt_in_{i}", width="stretch"):
-                    st.session_state["_pending_kw"] = r["키워드"]
-                    st.toast(f"'{r['키워드']}' 넣었어요 → 위쪽 📚 3. 정보성 글 탭을 눌러주세요")
-                    st.rerun()
+                    go_to(PAGE_INFO, r["키워드"], f"'{r['키워드']}'로 정보성 글을 써요 📚")
     written = [r["키워드"] for r in rows if r.get("이미 씀")]
     if written:
         st.caption("✔ 이미 쓴 키워드라 추천에서 뺐어요: " + ", ".join(written[:6]))
@@ -401,10 +397,14 @@ def render(cfg):
         with sub_col:
             subs = st.multiselect("보조 키워드 (같이 넣을 키워드 1~2개)",
                                   [k for k in df["키워드"] if k != pick], max_selections=2)
-        if st.button("✅ 이 키워드로 원고 쓰기", type="primary"):
-            st.session_state["main_kw"] = pick
-            st.session_state["sub_kws"] = subs
-            st.success(f"'{pick}' 선택 완료! 직접 다녀온 곳이면 위쪽 ✍️ 2. 방문 후기, 가격·예약·리스트 정리면 📚 3. 정보성 글 탭을 눌러주세요.")
+        g1, g2, _ = st.columns([1, 1, 1.4])
+        with g1:
+            if st.button("✍️ 방문 후기로 쓰기", type="primary", key="pick_review", width="stretch",
+                         help="직접 다녀온 곳이면 이쪽"):
+                go_to(PAGE_REVIEW, pick, f"'{pick}'로 방문 후기를 써요 ✍️", subs)
+        with g2:
+            if st.button("📚 정보성 글로 쓰기", key="pick_info", width="stretch", help="가격·예약·리스트 정리면 이쪽"):
+                go_to(PAGE_INFO, pick, f"'{pick}'로 정보성 글을 써요 📚", subs)
 
     st.divider()
     with st.expander("⚡ 지금 구글에서 뜨는 이슈 키워드 보기 (참고용)"):

@@ -1,0 +1,3 @@
+# 내 PC에서 테스트할 때만 (Streamlit Cloud에는 필요 없어요)
+-r requirements.txt
+pytest>=8.0,<10.0

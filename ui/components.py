@@ -31,6 +31,18 @@ SLOT_KIND = {"post": "방문 후기", "info_post": "정보성 글"}
 SLOT_KW = {"post": "post_kw", "info_post": "info_post_kw"}
 
 
+def go_to(page: str, kw: str = None, toast: str = None, subs: list = None):
+    """다른 화면으로 바로 이동 (+ 키워드 넣기). 다음 실행 맨 앞에서 app.navigation()이 반영해요."""
+    if kw:
+        st.session_state["_pending_kw"] = kw
+    if subs is not None:
+        st.session_state["_pending_subs"] = subs
+    st.session_state["_goto"] = page
+    if toast:
+        st.session_state["_pending_toast"] = toast
+    st.rerun()
+
+
 def section_title(num: str, title: str, sub: str = ""):
     """구역 제목: [번호] 제목 · 설명"""
     st.markdown(f'<div class="np-sec"><span class="n">{html.escape(num)}</span><span class="t">{html.escape(title)}</span>'
@@ -271,7 +283,7 @@ def show_post(post: dict, kw: str, key: str, photos_target: int = 0, target_lo: 
     return q
 
 
-def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra: dict = None):
+def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra: dict = None, board: dict = None):
     """발행 도구: 서식째 복사 · 사진 순서 ZIP · 보관함 저장"""
     st.markdown("#### 🧰 발행 도구")
     mapping, zip_bytes = {}, None
@@ -295,9 +307,16 @@ def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra:
             if heic_n:
                 st.caption(f"아이폰 HEIC 사진 {heic_n}장은 JPG로 바꿔서 넣어요." if HEIF_OK else
                            f"⚠️ HEIC 사진 {heic_n}장은 변환 도구(pillow-heif)가 없어 원본 그대로 들어가요.")
+        board = board or {}
+        if board.get("tone") and board["tone"] != "원본 유지":
+            st.caption(f"🎨 보정 '{board['tone']}'이 ZIP의 모든 사진에 들어가요.")
+        if board.get("blur"):
+            st.caption(f"🔒 아래 30% 가림: {', '.join(sorted(board['blur']))}")
         zip_bytes, mapping = photos_zip(files, photo_order(post["본문"], [f.name for f in files]),
                                         strip_gps=strip_gps, width=NAVER_WIDTH if resize else 0,
-                                        watermark=(wm.strip() if wm_on else ""))
+                                        watermark=(wm.strip() if wm_on else ""),
+                                        tone_preset=board.get("tone", "원본 유지"), blur_names=board.get("blur", ()),
+                                        extra_files=board.get("extra", ()))
     # ── 스마트에디터 ONE 복사 옵션 ──
     f1, f2 = st.columns([1.6, 1])
     with f1:
@@ -315,6 +334,14 @@ def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra:
                            + (" · 사진 자리 없이" if no_photo else "") + ")")
     if post.get("해시태그"):
         copy_text_button(post["해시태그"], "#️⃣ 해시태그 복사", key=f"tag_{key}")
+    if kind == "방문 후기":
+        shop = (st.session_state.get("f_shop") or "").strip()
+        addr = (st.session_state.get("f_addr") or "").strip()
+        if shop or addr:
+            copy_text_button(f"{shop} {addr}".strip(), "📍 상호명 + 주소 복사 (지도 첨부용)", key=f"map_{key}")
+            st.caption("스마트에디터 상단 '장소' 버튼 → 검색칸에 붙여넣으면 지도를 바로 찾을 수 있어요.")
+        else:
+            st.caption("📍 가게 이름·주소를 적어 두면 지도 첨부용 복사 버튼이 생겨요.")
     if strip_cites(post["본문"]) != post["본문"]:
         st.caption("복사할 때 본문의 출처 번호([3] 같은 것)는 자동으로 빠져요. 출처 목록은 위 '참고한 자료'에 있어요.")
     t2, t3 = st.columns(2) if files else (None, st.container())

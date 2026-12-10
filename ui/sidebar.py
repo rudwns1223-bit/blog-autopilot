@@ -7,8 +7,8 @@ import streamlit as st
 from dataclasses import replace
 from datetime import datetime
 
-from config import (C, CLAUDE_MODELS, DEFAULT_BLOG_ID, GEMINI_FALLBACK, GEMINI_MODELS, GROQ_MODELS, IMAGE_MODELS,
-                    Settings, secret, set_cfg)
+from config import (C, CLAUDE_MODELS, GEMINI_FALLBACK, GEMINI_MODELS, GROQ_MODELS, IMAGE_MODELS,
+                    Settings, default_blog_id, default_blog_name, secret, set_cfg)
 from domain.writer import build_style_profile
 from services.media import font_status
 from services.naver_api import blog_rss, probe_kind
@@ -19,10 +19,10 @@ def _profile_box(base: Settings) -> tuple:
     """📝 내 블로그 ID·표시 이름 + 최근 글로 말투 규칙 자동 추출 → (블로그 ID, 표시 이름)"""
     prof = load_profile()
     with st.expander("📝 내 블로그 · 말투 프로필", expanded=False):
-        blog_id = st.text_input("네이버 블로그 ID", prof.get("blog_id") or secret("BLOG_ID", DEFAULT_BLOG_ID),
+        blog_id = st.text_input("네이버 블로그 ID", prof.get("blog_id") or default_blog_id(),
                                 key="blog_id_input", help="blog.naver.com/ 뒤의 아이디. 내 최근 글·순위·내부 링크·유사 문장 검사에 써요.")
         blog_id = blog_id.strip().strip("/").split("/")[-1]
-        default_name = prof.get("blog_name") or secret("BLOG_NAME") or ("누리월드" if blog_id == DEFAULT_BLOG_ID else blog_id)
+        default_name = prof.get("blog_name") or secret("BLOG_NAME") or blog_id or default_blog_name()
         blog_name = st.text_input("카드·워터마크에 쓸 블로그 이름", default_name, key="blog_name_input",
                                   help="정리 카드 서명, 썸네일·사진 워터마크, 모바일 미리보기에 이 이름이 들어가요.").strip()
         if blog_name and blog_name != default_name:          # 바꿨을 때만 저장
@@ -57,8 +57,10 @@ def _profile_box(base: Settings) -> tuple:
                 st.rerun()
         else:
             st.caption("아직 이 블로그의 말투 프로필이 없어요. 만들기 전에는 기본 말투 규칙(친근한 해요체)을 써요."
-                       if blog_id != DEFAULT_BLOG_ID or not prof else "블로그 ID가 바뀌었어요. 말투 규칙을 다시 만들어 주세요.")
-    return blog_id or DEFAULT_BLOG_ID, blog_name or blog_id or DEFAULT_BLOG_ID
+                       if not prof.get("style_guide") else "블로그 ID가 바뀌었어요. 말투 규칙을 다시 만들어 주세요.")
+    if not blog_id:
+        st.caption("👆 블로그 ID를 넣으면 내 최근 글·순위·내부 링크·유사 문장 검사를 쓸 수 있어요.")
+    return blog_id, blog_name or blog_id or default_blog_name()
 
 
 
