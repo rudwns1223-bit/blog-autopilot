@@ -429,6 +429,15 @@ def _shot_time(name: str, digest: str, _data: bytes) -> str:
         return ""
 
 
+def shot_time(f) -> str:
+    """사진 1장의 EXIF 촬영 시각 (없으면 빈 문자열)"""
+    try:
+        data = f.getvalue()
+    except Exception:
+        return ""
+    return _shot_time(f.name, file_digest(data), data)
+
+
 def sort_by_shot_time(files) -> tuple:
     """업로드 사진을 촬영 시각순으로 → (정렬된 목록, 시각을 못 읽은 장수). 시각 없는 사진은 맨 뒤에 원래 순서대로"""
     stamped = []

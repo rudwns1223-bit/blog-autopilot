@@ -7,10 +7,12 @@ import re
 import streamlit as st
 
 from config import Settings
-from domain.analyzer import _num_tokens, copied_from_sample
+from domain.analyzer import copied_from_sample
 from domain.parser import parse_post
-from domain.prompts import (POLISH_PROMPT, QUESTION_PROMPT, RECEIPT_PROMPT, SECTION_IMG_PROMPT, SEED_SYSTEM,
+from domain.prompts import (HUMANIZE_PROMPT, POLISH_PROMPT, QUESTION_PROMPT, RECEIPT_PROMPT, RESTORE_PROMPT,
+                            SECTION_IMG_PROMPT, SEED_SYSTEM,
                             SPONSOR_PROMPT, STYLE_PROFILE_PROMPT, TITLE_PROMPT, VERIFY_PROMPT, seed_prompt)
+from domain.factcheck import guard_ai, info_type, match_line
 from services.llm import call_llm, extract_json, strip_think
 from services.naver_api import verify_snippets
 
@@ -49,20 +51,64 @@ def ensure_titles(cfg: Settings, post: dict, kw: str) -> dict:
     return post
 
 
-def polish_post(cfg: Settings, post: dict, evidence: str, kw: str, images=None) -> dict:
+def _draft_text(post: dict) -> str:
     draft = "\n".join(f"==={k}===\n{post.get(k, '')}" for k in ("제목", "본문", "해시태그", "요약카드")
                       if post.get(k) or k in ("제목", "본문"))
     if not post.get("제목") and post.get("제목목록"):
         draft = draft.replace("===제목===\n", "===제목===\n" + "\n".join(post["제목목록"]), 1)
+    return draft
+
+
+def polish_post(cfg: Settings, post: dict, evidence: str, kw: str, images=None, mode: str = "info",
+                style: str = "", must: dict = None, recent_intros: list = None, recent_closings: list = None,
+                extra_issues: list = None) -> dict:
+    """원고 다듬기
+    mode="review": 휴머나이징 편집(자연스러움 검사 결과를 짚어서 고침) · mode="info": 사실 검수 중심(기존 방식)
+    편집 뒤 사진 파일명·숫자·출처·체험단 필수 조건이 빠졌으면 1번 되살리기를 시도하고, 그래도 빠지면 원래 본문을 지켜요."""
+    from domain.quality import naturalness_report, preservation_check
     copied = copied_from_sample(post.get("본문", ""))
     copy_note = ("\n\n[예전 글과 똑같은 문장 — 뜻은 살리되 반드시 새 표현으로 바꿀 것. 근거 없는 경험이면 지울 것]\n" +
                  "\n".join(f"- {c}" for c in copied)) if copied else ""
-    raw, _ = ask(cfg, POLISH_PROMPT, f"[근거 자료]\n{evidence.strip() or '(없음)'}\n\n[원고]\n{draft}{copy_note}",
-                 temperature=0.3, max_tokens=8000, images=images)
+    before = naturalness_report(post.get("본문", ""), kw, recent_intros, recent_closings)
+    if mode == "review":
+        issues = "\n".join(f"- {i['type']}: {i['detail']}" + "".join(f"\n    · {x}" for x in i["sentences"][:4])
+                           for i in before["issues"]) or "- (자동 검사로 찾은 문제 없음 — 전체 흐름만 다듬기)"
+        if extra_issues:
+            issues += "\n" + "\n".join(f"- {x}" for x in extra_issues[:12])
+        must_txt = ", ".join((must or {}).get("keywords", []) + (must or {}).get("phrases", []) + (must or {}).get("links", []))
+        user = (f"[말투 가이드]\n{style or '(기본: 친근한 해요체)'}\n\n[검출된 문제]\n{issues}\n\n"
+                f"[근거 자료]\n{evidence.strip() or '(없음)'}\n\n[체험단 필수 조건]\n{must_txt or '(없음)'}\n\n"
+                f"[원고]\n{_draft_text(post)}{copy_note}")
+        system = HUMANIZE_PROMPT
+    else:
+        user = f"[근거 자료]\n{evidence.strip() or '(없음)'}\n\n[원고]\n{_draft_text(post)}{copy_note}"
+        system = POLISH_PROMPT
+    raw, meta = ask(cfg, system, user, temperature=0.4 if mode == "review" else 0.3, max_tokens=8000, images=images)
     new = parse_post(raw)
-    for k in ("참고자료", "차별화포인트", "이미지기획", "요약카드"):
+    lost = preservation_check(post.get("본문", ""), new.get("본문", ""), must) if new.get("본문") else ["본문 전체"]
+    restored = False
+    if lost and new.get("본문"):
+        try:
+            raw2, _ = ask(cfg, RESTORE_PROMPT, "[빠진 항목]\n" + "\n".join(f"- {x}" for x in lost) +
+                          f"\n\n[원본]\n{_draft_text(post)}\n\n[편집본]\n{raw}", temperature=0.1, max_tokens=8000)
+            fixed = parse_post(raw2)
+            lost2 = preservation_check(post.get("본문", ""), fixed.get("본문", ""), must) if fixed.get("본문") else lost
+            if len(lost2) < len(lost):
+                new, lost, restored = fixed, lost2, True
+        except Exception:
+            pass
+    if lost:                      # 그래도 빠지면 편집본 대신 원래 본문을 지켜요 (제목·태그만 반영)
+        new["본문"] = post.get("본문", "")
+    for k in ("참고자료", "차별화포인트", "이미지기획", "요약카드", "확인후보", "기획메모"):
         new[k] = new.get(k) or post.get(k, "")
     new["_meta"] = post.get("_meta", {})
+    for k in ("_ai_original", "_versions", "_pipeline", "_photo_plan"):
+        if k in post:
+            new[k] = post[k]
+    after = naturalness_report(new.get("본문", ""), kw, recent_intros, recent_closings)
+    new["_edit_report"] = {"mode": mode, "issues_before": len(before["issues"]), "issues_after": len(after["issues"]),
+                           "lost": lost, "restored": restored, "kept_original": bool(lost),
+                           "calls": 2 if restored or lost else 1, "usage": meta.get("usage", {})}
     return ensure_titles(cfg, new, kw)
 
 
@@ -104,41 +150,48 @@ def section_image_prompts(cfg: Settings, sections: list, kw: str) -> dict:
 
 
 def auto_verify(cfg: Settings, blocks: list, kw: str) -> dict:
-    """매장별로 네이버 뉴스·블로그를 찾아 원고 숫자와 대조 → {줄: {status, link, note}}"""
+    """매장별로 네이버 뉴스·블로그를 찾아 원고 숫자와 대조 → {줄: {status, link, note, as_of, type}}
+    상태: 확인됨 / 일부 확인 / 상충 / 확인 불가 / 일반 (domain.factcheck)
+    1차 규칙: 한 자료 안에 가게 이름 + 그 줄의 숫자가 함께 있어야 확인됨 (여러 자료에 흩어진 숫자는 확인 아님)
+    2차 AI: 규칙으로 못 정한 줄만. AI가 '확인됨'이라 해도 인용 자료로 다시 검사해서 낮출 수 있어요."""
     core = " ".join(kw.split()[1:]) if len(kw.split()) >= 3 else kw
-    results, bundle, refs = {}, [], []
+    results, bundle, refs, owner = {}, [], [], {}
     for b_ in blocks:
         snips = verify_snippets(f"{b_['name']} {core}".strip(), cfg.nv_id, cfg.nv_sec, cfg.nv_kind) \
             if cfg.has_naver else []
         start = len(refs) + 1
         refs.extend(snips)
-        idx_text = "\n".join(f"[{start + i}] {sn['title']} — {sn['desc']}" for i, sn in enumerate(snips)) or "(없음)"
-        bundle.append(f"[블록] {b_['name']}\n원고 줄:\n" + "\n".join(f"- {l}" for l in b_["lines"]) +
+        idx_text = "\n".join(f"[{start + i}] {sn['title']} — {sn['desc']}" + (f" ({sn['date']})" if sn.get("date") else "")
+                             for i, sn in enumerate(snips)) or "(없음)"
+        bundle.append(f"[블록] 가게: {b_['name']}\n원고 줄:\n" + "\n".join(f"- {l}" for l in b_["lines"]) +
                       f"\n근거 자료:\n{idx_text}")
-        # 1차: 숫자 표기 직접 대조 (AI 없이도 동작)
-        snip_toks = set().union(*[_num_tokens(sn["title"] + " " + sn["desc"]) for sn in snips]) if snips else set()
         for l in b_["lines"]:
-            lt = _num_tokens(l)
-            if lt and lt <= snip_toks:
-                src = next((i for i, sn in enumerate(snips) if lt & _num_tokens(sn["title"] + " " + sn["desc"])), 0)
-                results[l] = {"status": "확인", "link": snips[src]["link"], "note": "숫자 일치"}
-    # 2차: AI 대조 (표기가 다르거나 일부만 맞는 줄)
-    rest = [l for b_ in blocks for l in b_["lines"] if l not in results]
+            owner[l] = b_["name"]
+            got = match_line(l, b_["name"], snips)
+            if got:
+                sn = snips[got["src"]]
+                results[l] = {"status": got["status"], "link": sn["link"], "note": got["note"],
+                              "as_of": sn.get("date", ""), "type": info_type(l)}
+    rest = [l for b_ in blocks for l in b_["lines"] if l not in results or results[l]["status"] == "일부 확인"]
+    rest = [l for l in rest if l not in results]
     if rest and cfg.ai_ready:
         try:
             raw, _ = ask(cfg, VERIFY_PROMPT, "\n\n".join(bundle), temperature=0.1, max_tokens=6000)
             for it in (extract_json(raw, "array") or []):
-                line = it.get("line", "").strip()
+                line = str(it.get("line", "")).strip()
                 match = next((l for l in rest if l == line or l[:30] == line[:30]), None)
-                if not match:
+                if not match or match in results:
                     continue
                 src = it.get("source")
-                link = refs[src - 1]["link"] if isinstance(src, int) and 0 < src <= len(refs) else ""
-                results[match] = {"status": it.get("status", "못찾음"), "link": link, "note": it.get("note", "")}
+                sn = refs[src - 1] if isinstance(src, int) and 0 < src <= len(refs) else None
+                status, why = guard_ai(match, it.get("status", "확인 불가"), owner.get(match, ""), sn)
+                results[match] = {"status": status, "link": (sn or {}).get("link", ""),
+                                  "note": why or str(it.get("note", "")), "as_of": (sn or {}).get("date", ""),
+                                  "type": info_type(match)}
         except Exception:
             pass
     for l in rest:
-        results.setdefault(l, {"status": "못찾음", "link": "", "note": ""})
+        results.setdefault(l, {"status": "확인 불가", "link": "", "note": "", "as_of": "", "type": info_type(l)})
     return results
 
 

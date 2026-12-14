@@ -5,20 +5,20 @@ ui/sidebar.py — ⚙️ 사이드바: API 키·AI 모델·이미지 모델·데
 import streamlit as st
 
 from dataclasses import replace
-from datetime import datetime
 
 from config import (C, CLAUDE_MODELS, GEMINI_FALLBACK, GEMINI_MODELS, GROQ_MODELS, IMAGE_MODELS,
-                    Settings, default_blog_id, default_blog_name, secret, set_cfg)
-from domain.writer import build_style_profile
+                    Settings, PAGE_STYLE, default_blog_id, default_blog_name, secret, set_cfg)
+from domain.style import normalize_profile
 from services.media import font_status
-from services.naver_api import blog_rss, probe_kind
+from services.naver_api import probe_kind
 from services.storage import load_profile, save_profile, store_mode
+from ui.components import go_to
 
 
 def _profile_box(base: Settings) -> tuple:
-    """📝 내 블로그 ID·표시 이름 + 최근 글로 말투 규칙 자동 추출 → (블로그 ID, 표시 이름)"""
+    """📝 내 블로그 ID·표시 이름 → (블로그 ID, 표시 이름). 문체 프로필은 🧠 내 문체 화면에서 만들어요"""
     prof = load_profile()
-    with st.expander("📝 내 블로그 · 말투 프로필", expanded=False):
+    with st.expander("📝 내 블로그", expanded=False):
         blog_id = st.text_input("네이버 블로그 ID", prof.get("blog_id") or default_blog_id(),
                                 key="blog_id_input", help="blog.naver.com/ 뒤의 아이디. 내 최근 글·순위·내부 링크·유사 문장 검사에 써요.")
         blog_id = blog_id.strip().strip("/").split("/")[-1]
@@ -28,36 +28,10 @@ def _profile_box(base: Settings) -> tuple:
         if blog_name and blog_name != default_name:          # 바꿨을 때만 저장
             save_profile({**prof, "blog_name": blog_name})
             prof = {**prof, "blog_name": blog_name}
-        n = st.slider("분석할 최근 글 수", 10, 20, 15, key="style_n")
-        if st.button("🎨 최근 글로 말투 규칙 만들기", width="stretch", key="build_style",
-                     disabled=not blog_id, help="내 블로그 RSS 최근 글의 제목·요약에서 말투 습관만 뽑아요. 예문은 저장하지 않아요."):
-            cfg_tmp = replace(base, blog_id=blog_id)
-            if not cfg_tmp.ai_ready:
-                st.warning("AI 키를 넣고 데모 모드를 끄면 만들 수 있어요.")
-            else:
-                try:
-                    with st.spinner("최근 글을 읽고 말투를 분석하는 중..."):
-                        posts = blog_rss(blog_id)[:n]
-                        if len(posts) < 3:
-                            raise RuntimeError("최근 글을 3편 이상 못 가져왔어요. 블로그 ID와 RSS 공개 설정을 확인하세요.")
-                        guide = build_style_profile(cfg_tmp, posts)
-                    if not guide:
-                        raise RuntimeError("말투 규칙을 만들지 못했어요. 잠시 뒤 다시 눌러 주세요.")
-                    prof = {"blog_id": blog_id, "style_guide": guide, "n_posts": len(posts),
-                            "updated": f"{datetime.now():%Y-%m-%d %H:%M}"}
-                    save_profile(prof)
-                    st.success(f"최근 글 {len(posts)}편으로 말투 규칙을 만들었어요.")
-                except Exception as e:
-                    st.error(f"말투 분석 실패: {e}")
-        if prof.get("style_guide") and prof.get("blog_id") == blog_id:
-            st.caption(f"✅ {prof['blog_id']} · 최근 글 {prof.get('n_posts', '?')}편 기준 · {prof.get('updated', '')}")
-            edited = st.text_area("말투 규칙 (고쳐도 돼요)", prof["style_guide"], height=180, key="style_edit")
-            if edited != prof["style_guide"] and st.button("고친 규칙 저장", key="style_save", width="stretch"):
-                save_profile({**prof, "style_guide": edited})
-                st.rerun()
-        else:
-            st.caption("아직 이 블로그의 말투 프로필이 없어요. 만들기 전에는 기본 말투 규칙(친근한 해요체)을 써요."
-                       if not prof.get("style_guide") else "블로그 ID가 바뀌었어요. 말투 규칙을 다시 만들어 주세요.")
+        prof_src = normalize_profile(prof).get("source") or "기본 문체"
+        st.caption(f"✍️ 문체 프로필: {prof_src}")
+        if st.button("🧠 내 문체 화면으로", width="stretch", key="goto_style"):
+            go_to(PAGE_STYLE)
     if not blog_id:
         st.caption("👆 블로그 ID를 넣으면 내 최근 글·순위·내부 링크·유사 문장 검사를 쓸 수 있어요.")
     return blog_id, blog_name or blog_id or default_blog_name()

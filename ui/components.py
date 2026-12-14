@@ -5,6 +5,7 @@ ui/components.py — 여러 탭이 같이 쓰는 화면 조각
 - 발행 도구(서식 복사·사진 ZIP·보관함 저장), 원고 확정+자동 임시저장(commit_post)
 """
 import hashlib
+from datetime import datetime
 import html
 import json
 
@@ -14,7 +15,10 @@ from config import C, Settings, get_cfg
 from domain.analyzer import (MOBILE_TITLE_CUT, group_fact_blocks, insert_related_block, mobile_readability,
                              quality_check, readiness, related_posts, title_ctr, unverified_number_lines)
 from domain.parser import body_to_html, photo_order, strip_cites, strip_photo_marks
-from domain.prompts import DEFAULT_STYLE_GUIDE, fix_instructions
+from domain.factcheck import ICON as FC_ICON, STATUSES as FC_STATUSES, normalize_status, summarize as fc_summarize
+from domain.prompts import fix_instructions
+from domain.quality import recent_openings
+from domain.style import approved_rules, default_profile, normalize_profile, style_prompt
 from domain.writer import auto_verify, polish_post, write_post
 from services.media import HEIF_OK, NAVER_WIDTH, font_status, is_heic, photos_zip, safe_name, thumb_data_uri
 from services.naver_api import my_recent_posts
@@ -49,16 +53,78 @@ def section_title(num: str, title: str, sub: str = ""):
                 f'<span class="s">{html.escape(sub)}</span></div>', unsafe_allow_html=True)
 
 
-def current_style(cfg: Settings) -> tuple:
-    """(말투 규칙, 출처 설명) — 지금 블로그 ID로 만든 프로필이 있으면 그것, 없으면 기본 규칙"""
+def current_profile(cfg: Settings) -> dict:
+    """지금 쓰는 문체 프로필 (v3 구조). 다른 블로그 ID로 만든 프로필이면 기본 문체 + 내가 승인한 수정 규칙"""
     prof = load_profile()
-    if prof.get("style_guide") and prof.get("blog_id") == cfg.blog_id:
-        return prof["style_guide"], f"{cfg.blog_id} 최근 글 {prof.get('n_posts', '?')}편에서 뽑은 말투"
-    return DEFAULT_STYLE_GUIDE, "기본 말투 규칙 (사이드바 '📝 내 블로그 · 말투 프로필'에서 내 말투로 바꿀 수 있어요)"
+    if prof.get("blog_id") and cfg.blog_id and prof.get("blog_id") != cfg.blog_id:
+        base = default_profile()
+        base["learned_rules"] = normalize_profile(prof).get("learned_rules", [])
+        return base
+    return normalize_profile(prof)
+
+
+def current_style(cfg: Settings) -> tuple:
+    """(프롬프트용 말투 가이드, 출처 설명)"""
+    prof = current_profile(cfg)
+    n_rules = len(approved_rules(prof))
+    src = prof.get("source") or "기본 문체"
+    if prof.get("updated"):
+        src += f" · {prof['updated']}"
+    if n_rules:
+        src += f" · 내가 승인한 수정 규칙 {n_rules}개"
+    if src.startswith("기본"):
+        src += " (🧠 내 문체 화면에서 내 글로 문체를 학습시킬 수 있어요)"
+    return style_prompt(prof), src
+
+
+def recent_bodies(exclude: str = "", limit: int = 8, same_as: dict = None) -> list:
+    """최근 '다른' 글 본문 (보관함 → 임시저장 → 내 블로그 RSS 요약) — 도입·마무리가 겹치지 않게 비교할 때
+    same_as(지금 원고)를 주면 같은 원고의 이전 버전(최초 AI 원고가 같은 것)은 빼요"""
+    origin = (same_as or {}).get("_ai_original", "")[:300]
+    out = []
+    try:
+        data = load_data()
+        out += [p.get("body", "") for p in data.get("posts", []) if not origin or p.get("ai_original", "")[:300] != origin]
+        out += [d.get("post", {}).get("본문", "") for d in data.get("drafts", [])
+                if not origin or d.get("post", {}).get("_ai_original", "")[:300] != origin]
+    except Exception:
+        pass
+    try:
+        out += [r.get("desc", "") for r in my_recent_posts(get_cfg().blog_id)]
+    except Exception:
+        pass
+    seen, res = set(), []
+    for b in out:
+        k = (b or "")[:80]
+        if b and b != exclude and k not in seen:
+            seen.add(k)
+            res.append(b)
+    return res[:limit]
 
 
 def commit_post(slot: str, post: dict, kw: str, reason: str = "생성"):
-    """원고를 화면 상태에 넣고 곧바로 자동 임시저장 (데모 모드는 저장하지 않아요)"""
+    """원고를 화면 상태에 넣고 곧바로 자동 임시저장 (데모 모드는 저장하지 않아요)
+    - 새로 만든 원고는 '최초 AI 원고'(_ai_original)를 기억해요 → 나중에 최종본과 비교해 문체를 배워요
+    - 고칠 때마다 바로 전 버전을 _versions(최근 5개)에 쌓아요 → 수정 전후 비교·되돌리기"""
+    old = st.session_state.get(slot)
+    post = dict(post)
+    if reason == "생성" or not old:
+        post.setdefault("_ai_original", post.get("본문", ""))
+        post.setdefault("_ai_titles", post.get("제목목록", [])[:1])
+        post.setdefault("_versions", [])
+    else:
+        post["_ai_original"] = old.get("_ai_original", old.get("본문", ""))
+        post["_ai_titles"] = old.get("_ai_titles", old.get("제목목록", [])[:1])
+        if old.get("본문") != post.get("본문"):
+            post["_versions"] = (old.get("_versions", []) + [{
+                "reason": old.get("_last_reason", "이전"), "time": datetime.now().strftime("%H:%M"),
+                "본문": old.get("본문", ""), "제목목록": old.get("제목목록", []), "해시태그": old.get("해시태그", "")}])[-5:]
+        else:
+            post["_versions"] = old.get("_versions", [])
+        for k in ("_pipeline", "_photo_plan", "_quality_runs"):
+            if k in old and k not in post:
+                post[k] = old[k]
+    post["_last_reason"] = reason
     st.session_state[slot] = post
     st.session_state[SLOT_KW.get(slot, slot + "_kw")] = kw
     if not get_cfg().demo:
@@ -193,25 +259,45 @@ def show_meta(post: dict):
         st.warning(" ".join(notes))
 
 
+def sponsor_must() -> dict:
+    sp = st.session_state.get("_sponsor_active") or {}
+    return {"keywords": sp.get("필수키워드") or [], "phrases": (sp.get("필수문구") or []) + ([sp["대가표시"]] if sp.get("대가표시") else []),
+            "links": sp.get("필수링크") or []}
+
+
 def show_polish_button(state_key: str, evidence: str, kw: str, images=None):
     post = st.session_state.get(state_key)
     if not post:
         return
+    review = state_key == "post"
+    rep = post.get("_edit_report")
     if post.get("수정내역"):
-        with st.expander("✨ 검수에서 고친 내용", expanded=True):
+        with st.expander("✨ 편집에서 고친 내용", expanded=True):
             st.markdown(post["수정내역"])
-    if st.button("✨ AI 티·지어낸 내용 자동 검수 및 다듬기", key=f"polish_{state_key}", width="stretch",
-                 help="메모·사진·자료와 원고를 대조해 지어낸 내용과 모순을 지우고 말투를 다듬어요. AI를 한 번 더 호출해요."):
+            if rep:
+                st.caption(f"자연스러움 검사 문제 {rep['issues_before']}개 → {rep['issues_after']}개"
+                           + (" · 빠진 사실을 되살렸어요" if rep.get("restored") else ""))
+    if rep and rep.get("kept_original"):
+        st.warning("⚠️ 편집하면서 " + ", ".join(rep["lost"][:5]) + " 이(가) 빠져서 본문은 편집 전 그대로 뒀어요 (제목·태그만 반영).")
+    label = "✨ 사람처럼 다듬기 (AI 티·지어낸 내용 편집)" if review else "✨ AI 티·지어낸 내용 자동 검수 및 다듬기"
+    if st.button(label, key=f"polish_{state_key}", width="stretch",
+                 help="문단 리듬·어미 반복·사진 나열·뻔한 인사·과장·근거 없는 경험을 찾아 고쳐요. "
+                      "가격·사진 파일명·체험단 필수 문구는 지켜요. AI를 1~2번 더 불러요."):
         cfg = get_cfg()
         if not cfg.ai_ready:
             st.warning("AI 키를 넣으면 쓸 수 있어요.")
             return
-        with st.spinner("원고를 검수하고 다듬는 중..."):
+        with st.spinner("원고를 사람처럼 다듬는 중..."):
             try:
-                commit_post(state_key, polish_post(cfg, post, evidence, kw, images), kw, "검수·다듬기")
+                bodies = recent_bodies(exclude=post.get("본문", ""), same_as=post)
+                intros, closings = recent_openings(bodies)
+                new = polish_post(cfg, post, evidence, kw, images, mode="review" if review else "info",
+                                  style=current_style(cfg)[0] if review else "", must=sponsor_must(),
+                                  recent_intros=intros, recent_closings=closings)
+                commit_post(state_key, new, kw, "사람처럼 다듬기" if review else "검수·다듬기")
                 st.rerun()
             except Exception as e:
-                st.error(f"검수 실패: {e}")
+                st.error(f"편집 실패: {e} — 원고는 그대로예요.")
 
 
 def show_post(post: dict, kw: str, key: str, photos_target: int = 0, target_lo: int = 0, sponsor: list = None,
@@ -239,30 +325,32 @@ def show_post(post: dict, kw: str, key: str, photos_target: int = 0, target_lo: 
                     with st.spinner("매장별로 기사·블로그를 찾아 대조하는 중... (30초~1분)"):
                         blocks = group_fact_blocks(post["본문"], unv)
                         vres = auto_verify(cfg, blocks, kw) if not cfg.demo else {
-                            l: {"status": ["확인", "못찾음", "다름"][i % 3], "link": "https://example.com", "note": "데모"}
-                            for i, l in enumerate(unv)}
+                            l: {"status": ["확인됨", "확인 불가", "상충", "일부 확인"][i % 4], "link": "https://example.com",
+                                "note": "데모"} for i, l in enumerate(unv)}
                     st.session_state[f"verify_{key}"] = vres
-                    for line, k in zip(unv, ukeys):
-                        if vres.get(line, {}).get("status") in ("확인", "일반"):
+                    for line, k in zip(unv, ukeys):           # 확인됨·일반만 자동 체크 (일부 확인은 직접 봐야 해요)
+                        if normalize_status(vres.get(line, {}).get("status", "")) in ("확인됨", "일반"):
                             st.session_state[k] = True
                     st.rerun()
             with v2:
                 if vres:
-                    cnt = {s_: sum(1 for v in vres.values() if v["status"] == s_) for s_ in ("확인", "일반", "다름", "못찾음")}
-                    st.caption(f"✅ 확인 {cnt['확인']} · 💬 일반 조언 {cnt['일반']} · ⚠️ 출처와 다름 {cnt['다름']} · "
-                               f"❓ 못 찾음 {cnt['못찾음']} — ⚠️·❓ 줄만 공식 채널에서 직접 확인하면 돼요.")
+                    cnt = fc_summarize(vres)
+                    st.caption(" · ".join(f"{FC_ICON[s_]} {s_} {cnt[s_]}" for s_ in FC_STATUSES) +
+                               " — 🟡·⚠️·❓ 줄만 공식 채널에서 직접 확인하면 돼요. '확인됨'은 한 자료 안에 가게 이름과 값이 함께 있을 때만이에요.")
                 else:
                     st.caption("버튼을 누르면 출처에서 확인된 줄은 자동 체크되고, 출처와 다르거나 못 찾은 줄만 남아요.")
-            icon = {"확인": "✅", "일반": "💬", "다름": "⚠️", "못찾음": "❓"}
             blocks = group_fact_blocks(post["본문"], unv)
             kmap = dict(zip(unv, ukeys))
-            order = {"다름": 0, "못찾음": 1, "": 2, "일반": 3, "확인": 4}
-            for b_ in sorted(blocks, key=lambda b: min(order.get(vres.get(l, {}).get("status", ""), 2) for l in b["lines"])):
+            order = {"상충": 0, "확인 불가": 1, "일부 확인": 2, "": 3, "일반": 4, "확인됨": 5}
+            st_of = lambda l: normalize_status(vres[l]["status"]) if l in vres else ""
+            for b_ in sorted(blocks, key=lambda b: min(order.get(st_of(l), 3) for l in b["lines"])):
                 st.markdown(f"**{b_['name']}**")
                 for line in b_["lines"]:
                     v = vres.get(line, {})
-                    tag = icon.get(v.get("status", ""), "")
-                    note = f" — {v['note']}" if v.get("note") and v.get("status") in ("다름",) else ""
+                    s_ = st_of(line)
+                    tag = FC_ICON.get(s_, "")
+                    note = (f" — {v['note']}" if v.get("note") and s_ in ("상충", "일부 확인") else "") + \
+                           (f" ({v['as_of']} 자료)" if v.get("as_of") and s_ != "확인 불가" else "")
                     lc1, lc2 = st.columns([6, 1])
                     with lc1:
                         st.checkbox(f"{tag} {line[:110]}{note}", key=kmap[line])
@@ -274,8 +362,8 @@ def show_post(post: dict, kw: str, key: str, photos_target: int = 0, target_lo: 
         st.error(f"⚠️ 내 예전 글과 똑같은 문장 {len(q['예전 글과 겹침'])}개 — 그대로 올리면 네이버가 유사 문서로 볼 수 있어요. "
                  "'검수 및 다듬기'를 누르거나 직접 바꿔주세요:\n\n" + "\n".join(f"- {h}" for h in q["예전 글과 겹침"][:8])
                  + (f"\n\n겹친 글: {', '.join(src[:4])}" if src else ""))
-    if q["사진 최대 연속"] >= 3:
-        st.warning(f"📷 사진이 {q['사진 최대 연속']}장 연달아 붙어 있어요. '검수 및 다듬기'를 누르면 1~2장씩 나누고 설명을 붙여요.")
+    if q["사진 최대 연속"] >= 4:
+        st.warning(f"📷 사진이 {q['사진 최대 연속']}장 연달아 붙어 있어요. 흐름이 바뀌는 곳에 짧은 이야기 문단을 넣어 나눠 주세요.")
     if q["반말 문장"]:
         st.warning("반말 메모체가 남아 있어요: " + " / ".join(q["반말 문장"][:4]))
     if q["AI 말투"]:
@@ -357,7 +445,7 @@ def finishing_tools(post: dict, kw: str, key: str, kind: str, files=None, extra:
             rec = new_post_record(post, kw, kind, {k: v for k, v in (extra or {}).items() if k != "crm_id"})
             target = next((p for p in data["posts"] if crm_id and p.get("id") == crm_id), None)
             if target:                                    # 미리 등록한 체험단 일정에 원고를 채워 넣어요
-                for k in ("title", "titles", "body", "tags", "keyword"):
+                for k in ("title", "titles", "body", "tags", "keyword", "ai_original", "ai_title"):
                     target[k] = rec[k]
                 for k, v in rec.items():
                     if k in ("sponsor", "agency", "visit_due", "post_due", "benefit_value") and v not in ("", None, 0):

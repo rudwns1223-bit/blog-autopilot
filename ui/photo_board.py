@@ -8,7 +8,7 @@ ui/photo_board.py — 📸 방문 후기 사진 보드 (v2.1 사진 반자동화
 import streamlit as st
 
 from config import C
-from services.media import (HEIF_OK, PhotoItem, TONE_PRESETS, analyze_photos, file_digest, is_heic,
+from services.media import (HEIF_OK, PhotoItem, TONE_PRESETS, analyze_photos, file_digest, is_heic, shot_time,
                             make_collage_2up, sort_by_shot_time, thumb_jpeg)
 
 COLS = 3
@@ -56,7 +56,7 @@ def photo_board(files, sort_by_time: bool = True) -> dict:
     collages = [PhotoItem(c["name"], c["data"]) for c in st.session_state.get("pb_collages", [])]
     items = uniq + collages
     result = {"all": items, "selected": [], "notes": {}, "blur": set(), "tone": TONE_PRESETS[0], "thumb": None,
-              "no_time": no_time}
+              "no_time": no_time, "meta": {}}
     if not items:
         return result
 
@@ -155,5 +155,7 @@ def photo_board(files, sort_by_time: bool = True) -> dict:
         "blur": {f.name for f in items if st.session_state[f"pbb_{keys[f.name]}"]},
         "tone": st.session_state.get("tone_preset", TONE_PRESETS[0]),
         "thumb": next((f for f in items if keys[f.name] == st.session_state.get("pb_thumb")), None),
+        "meta": {f.name: {"group": info.get(f.name, {}).get("group_id"), "best": info.get(f.name, {}).get("is_best", True),
+                          "time": shot_time(f), "digest": file_digest(f.getvalue())} for f in items},
     })
     return result

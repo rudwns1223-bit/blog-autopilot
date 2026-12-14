@@ -1,4 +1,4 @@
-# 블로그 오토파일럿 2.1 — 설계안
+# 블로그 오토파일럿 3.0 — 설계안
 
 ## 1. 폴더 구조
 
@@ -16,7 +16,15 @@ blog-autopilot/
 │  ├─ analyzer.py          키워드 점수, 품질검사, 유사 문장, 체험단 검사, 발행 준비도, 팩트체크 보조
 │  ├─ parser.py            AI 답 → 원고 구조, 표·카드 내용 추출, 발행용 HTML
 │  ├─ hunter.py            🏚 주제 하나 → 빈집 키워드 자동 탐색 (연관어 2단계 확장 + 상위 글 조사 + 기회 점수)
-│  ├─ writer.py            AI 작업 흐름 (생성·검수·제목·시드·인터뷰·체험단·섹션 사진·자동 확인)
+│  ├─ writer.py            AI 작업 흐름 (생성·사람처럼 다듬기·제목·시드·체험단·섹션 사진·자동 확인)
+│  ├─ style.py             v3 문체 프로필 14항목 + 실측 숫자, 규칙 정리(예문·고유명사 제거), style_prompt
+│  ├─ quality.py           v3 자연스러움 검사, 사실 보존 검사, 근거 없는 경험, 콘텐츠 품질 100점, 발행 전 경고
+│  ├─ storyline.py         v3 사진 기록(P01…), 분석 정리, 기획 정규화·검증(사진 정확히 한 번), 사진 사용 추적
+│  ├─ pipeline.py          v3 고품질 파이프라인(분석+기획 → 원고 → 편집), 단계 상태·이어 하기, 차별화 인터뷰
+│  ├─ learning.py          v3 수정 이력(문장 diff) → 반복 수정만 규칙 후보
+│  ├─ factcheck.py         v3 팩트 확인 (한 자료 = 가게 이름 + 값), 상태 5종, AI 판정 재검사
+│  ├─ performance.py       v3 성과 분석 (입력값만, 중앙값·글 수, 리뉴얼 추천, CSV)
+│  ├─ compare.py           v3 v2.1 vs v3.0 지표 비교
 │  └─ demo.py              데모 데이터
 ├─ ui/
 │  ├─ sidebar.py           키·모델 입력 → Settings 반환
@@ -25,7 +33,11 @@ blog-autopilot/
 │  ├─ tab_discover.py      🔥 주제 발굴
 │  ├─ tab_review.py        ✍️ 방문 후기
 │  ├─ tab_info.py          📚 정보성 글
-│  ├─ tab_archive.py       🗂 보관함 (+ 자동 임시저장 복구)
+│  ├─ tab_archive.py       🗂 보관함 (+ 자동 임시저장 복구, 📈 성과 분석)
+│  ├─ tab_style.py         🧠 내 문체 (v3: 프로필 만들기·고치기·초기화)
+│  ├─ learning_ui.py       🧠 수정 이력 기록·규칙 승인/거절/초기화
+│  ├─ quality_ui.py        📊 품질 점수·발행 전 경고·한눈에 보기·자동 개선·되돌리기·전후 비교
+│  ├─ performance_ui.py    📈 성과 입력·CSV·비교
 │  ├─ tab_calendar.py      📅 시즌 캘린더
 │  └─ tab_guide.py         📌 운영 가이드
 ├─ assets/fonts/           나눔고딕 Bold·ExtraBold + 나눔손글씨 펜 (OFL) — 카드 한글 폰트
@@ -109,3 +121,47 @@ blog-autopilot/
 | 음력·절기 | `LUNAR_SEASON_EVENTS` 2026~2028 설날·추석·초복·중복·말복(우주항공청 월력요항·한국천문연구원 기준), 표가 있는 해는 대략 복날 항목 제외 | config.py, domain/analyzer.py `upcoming_events` |
 | 발행 편의 | 📍 상호명+주소 복사, 🔄 RSS 일괄 매칭(제목 같음 > 키워드 포함 > 제목 단어 50%↑, 1:1) → URL·발행 완료 | ui/components.py, domain/analyzer.py `match_published`, ui/tab_archive.py |
 | 테스트 | `tests/test_core.py` 20개 (parser·analyzer·media) | tests/ |
+
+
+### v3.0 — 개인화 AI 블로거 (방문 후기 품질)
+
+**원칙**: 기능 수보다 결과물 품질. 기존 데이터·출력 형식·정보성 글은 그대로, 같은 기능은 새로 만들지 않고 고도화.
+
+#### 고품질 파이프라인 (`domain/pipeline.py`)
+```
+입력(키워드·가게 정보·메모·인터뷰·사진 기록·말투·상위 글·체험단)
+  └ input_hash → session["pipe_state"] (같은 입력이면 끝난 단계 재사용)
+① plan   : 사진 ≤8장 & 사진 보는 모델 → ANALYZE_PLAN_PROMPT 1번 (분석+기획 JSON)
+           사진 9장+ → PHOTO_ANALYSIS_PROMPT 8장씩 → PLAN_PROMPT(글자만)
+           사진 못 보는 모델 → 분석 '미분석' + PLAN_PROMPT
+           JSON 실패 → 'JSON만 다시' 1번 → 그래도 실패면 사진 순서대로 기본 기획(fallback)
+           validate_storyline: 없는 id 삭제 · 중복 1번만 · 빠진 사진은 같은 유사컷/가까운 촬영시각 섹션으로 · 4장+ 섹션 분할
+② write  : REVIEW_V3_PROMPT (글 기획 + 사진 분석 글자, 사진은 다시 안 보냄) → ===확인후보=== 분리
+③ edit   : writer.polish_post(mode="review") — naturalness_report로 찾은 문장부터 고침 → preservation_check
+           (사진 파일명·숫자·출처·체험단 필수 조건) → 빠지면 RESTORE_PROMPT 1번 → 그래도 빠지면 원래 본문 유지
+실패 → StageError(stage) · state["failed"], 끝난 단계는 유지
+```
+사진 분석 캐시: `session["_photo_ai_cache"]["{md5}|{model}"]` — 인터뷰 때 분석한 결과를 원고 때 재사용.
+원고 메타: `_pipeline`(단계별 calls·seconds·tokens), `_photo_plan`(plan·report·analyses·files), `_ai_original`, `_versions`(최근 5개), `_draft_before_edit`.
+
+#### 문체 프로필 v3 (`domain/style.py`, `data["profile"]`)
+`{"version": 3, "fields": {14개 항목}, "stats": {실측}, "learned_rules": [{signal, rule, evidence, status}], "source", "updated", "blog_id", "blog_name"}`
+예전 `style_guide` 문자열은 `fields["legacy"]`로 읽어서 그대로 써요. 과거 글 원문은 AI에 보내지 않아요(유사 문서 검사에만).
+
+#### 수정 이력 학습 (`domain/learning.py`, `data["edit_history"]` 최대 30건)
+기록: AI 원고·최종본·문장 단위 변경·지운/넣은 표현·구조(문장·문단 길이·이모티콘)·제목.
+신호(signal) → 서로 다른 글 2편 이상(표현 추가·단어 삭제는 3편)에서 반복될 때만 후보. 키워드·숫자 들어간 단어 제외.
+문장 길이는 '고쳐 쓴 문장 쌍'끼리만, 문단 판단은 분량이 80% 이상 남았을 때만 (지운 문장에 휘둘리지 않게).
+승인(approved)만 `style_prompt`에 들어가요. 거절한 규칙은 다시 후보로 안 올라와요.
+
+#### 콘텐츠 품질 (`domain/quality.py`)
+항목 점수 = (규칙 + min(AI, 규칙+0.2)) / 2. AI 감점 지적은 원고에 실제로 있는 문장만 채택. 발행 준비도(형식)와 별개.
+발행 전 경고: 근거 없는 직원·대기·동행인·냄새·붐빔 서술, [✍️] 빈칸, 확인 안 된 가격·날짜, 확인 후보.
+
+#### 팩트 확인 (`domain/factcheck.py`)
+v2.1 버그: 여러 자료의 숫자를 합집합으로 모아 '확인' → v3: 자료 1개 안에서 가게 이름(다른 지점이면 제외) + 값·단위가 모두 있어야 '확인됨'.
+AI 판정 '확인됨'도 인용 자료로 다시 검사해 낮출 수 있어요. 예전 상태(확인/다름/못찾음)는 새 상태로 읽어요.
+
+#### 테스트
+`tests/test_v3_style.py`, `test_v3_pipeline.py`, `test_v3_performance.py`, `test_v3_compare.py` — 가짜 AI(FakeAI)로 시나리오 실행.
+실제 Gemini·Claude·Groq 호출 품질은 API 키가 필요해서 이 테스트로는 확인하지 못해요.

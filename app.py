@@ -23,12 +23,12 @@ import streamlit as st
 st.set_page_config(page_title="블로그 오토파일럿", page_icon="📝", layout="wide")
 
 from config import PAGES, build_css, secret  # noqa: E402  (set_page_config가 가장 먼저 와야 해요)
-from ui import tab_archive, tab_calendar, tab_discover, tab_guide, tab_info, tab_review  # noqa: E402
+from ui import tab_archive, tab_calendar, tab_discover, tab_guide, tab_info, tab_review, tab_style  # noqa: E402
 from ui.sidebar import render_sidebar  # noqa: E402
 
 st.markdown(build_css(), unsafe_allow_html=True)
 
-PAGE_MODULES = dict(zip(PAGES, [tab_discover, tab_review, tab_info, tab_archive, tab_calendar, tab_guide]))
+PAGE_MODULES = dict(zip(PAGES, [tab_discover, tab_review, tab_info, tab_archive, tab_style, tab_calendar, tab_guide]))
 
 
 # ════════════════════════════════════════════════════════════════

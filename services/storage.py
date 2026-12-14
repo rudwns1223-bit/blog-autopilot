@@ -20,7 +20,7 @@ import streamlit as st
 from config import secret
 
 DATA_PATH = "blog_autopilot_data.json"
-EMPTY_DATA = {"posts": [], "plans": [], "drafts": [], "profile": {}}
+EMPTY_DATA = {"posts": [], "plans": [], "drafts": [], "profile": {}, "edit_history": []}
 MAX_DRAFTS = 15
 LOCAL_FILE = Path(__file__).resolve().parent.parent / ".blog_autopilot" / DATA_PATH
 
@@ -162,7 +162,10 @@ def new_post_record(post: dict, kw: str, kind: str, extra: dict = None) -> dict:
         "created": date.today().isoformat(), "kind": kind, "keyword": kw,
         "title": (post.get("제목목록") or [kw])[0], "titles": post.get("제목목록", []),
         "body": post.get("본문", ""), "tags": post.get("해시태그", ""),
-        "status": "초안", "url": "", "planned": "", "ranks": [], **(extra or {}),
+        "status": "초안", "url": "", "planned": "", "ranks": [],
+        "ai_original": post.get("_ai_original", ""),          # v3: 최초 AI 원고 (수정 이력 학습용)
+        "ai_title": (post.get("_ai_titles") or post.get("제목목록") or [""])[0] if post.get("_ai_original") else "",
+        **(extra or {}),
     }
 
 

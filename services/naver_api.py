@@ -261,6 +261,18 @@ def check_rank(kw: str, blog_id: str, url: str, cid: str, csec: str, kind: str):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
+def _short_date(v: str) -> str:
+    """'Mon, 30 Nov 2026 10:00:00 +0900' / '20261130' → '2026-11-30'"""
+    v = (v or "").strip()
+    if re.fullmatch(r"\d{8}", v):
+        return f"{v[:4]}-{v[4:6]}-{v[6:]}"
+    try:
+        from email.utils import parsedate_to_datetime
+        return parsedate_to_datetime(v).strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
 def verify_snippets(query: str, cid: str, csec: str, kind: str) -> list:
     clean = lambda x: html.unescape(re.sub(r"<[^>]+>", "", x or "")).strip()
     out = []
@@ -271,7 +283,8 @@ def verify_snippets(query: str, cid: str, csec: str, kind: str) -> list:
             r.raise_for_status()
             for it in r.json().get("items", []):
                 out.append({"title": clean(it.get("title")), "desc": clean(it.get("description")),
-                            "link": it.get("originallink") or it.get("link", "")})
+                            "link": it.get("originallink") or it.get("link", ""),
+                            "date": _short_date(it.get("pubDate") or it.get("postdate") or "")})
         except Exception:
             continue
     return out

@@ -107,8 +107,9 @@ def section_cards(body: str) -> list:
 
 def parse_post(text: str) -> dict:
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S)  # 추론형 모델 대비
-    parts = {"제목": "", "본문": "", "해시태그": "", "차별화포인트": "", "요약카드": "", "참고자료": "", "수정내역": "", "이미지기획": ""}
-    pattern = r"===\s*(제목|본문|해시태그|차별화포인트|요약카드|참고자료|수정내역|이미지기획)\s*==="
+    parts = {"제목": "", "본문": "", "해시태그": "", "차별화포인트": "", "요약카드": "", "참고자료": "", "수정내역": "",
+             "이미지기획": "", "확인후보": "", "기획메모": ""}
+    pattern = r"===\s*(제목|본문|해시태그|차별화포인트|요약카드|참고자료|수정내역|이미지기획|확인후보|기획메모)\s*==="
     pieces = re.split(pattern, text)
     for i in range(1, len(pieces) - 1, 2):
         parts[pieces[i]] = pieces[i + 1].strip()
@@ -117,7 +118,17 @@ def parse_post(text: str) -> dict:
     titles = [re.sub(r"^\s*\d+[.)]\s*", "", t).strip()
               for t in parts["제목"].splitlines() if t.strip()]
     parts["제목목록"] = titles
+    parts["본문"] = publishable_body(parts["본문"])
     return parts
+
+
+INTERNAL_LINE = re.compile(r"^\s*(\[(내부|검수|확인\s?후보|기획|분석|AI)[^\]]*\]|※\s?(검수|AI|내부)|\((AI|검수|내부)\s)")
+
+
+def publishable_body(body: str) -> str:
+    """발행용 본문에 AI 내부 메모·검수 표시가 섞여 들어오면 그 줄만 빼요 (사진 자리·[✍️] 빈칸은 그대로)"""
+    lines = [l for l in (body or "").splitlines() if not INTERNAL_LINE.match(l)]
+    return "\n".join(lines).strip()
 
 
 PHOTO_RE = re.compile(r"\[📷 사진:\s*([^\]]+?)\]")

@@ -12,14 +12,19 @@ from config import DISCLOSURE, POST_TYPES, REVIEW_TARGETS
 from domain.analyzer import body_len, quality_check, sponsor_checks
 from domain.demo import DEMO_QUESTIONS, demo_post
 from domain.parser import parse_post
-from domain.prompts import REVIEW_PROMPT, build_user_prompt
-from domain.writer import extract_receipt, extract_sponsor_rules, interview_questions, receipt_to_fields, write_post
+from domain.pipeline import STAGES, StageError, input_hash, new_state, run_hq, smart_questions, sponsor_text
+from domain.compare import compare_versions
+from domain.prompts import REVIEW_PROMPT, REVIEW_PROMPT_V21, build_user_prompt
+from domain.quality import recent_openings
+from domain.storyline import LAYOUT_LABEL, photo_records, photo_usage
+from domain.writer import ask, extract_receipt, extract_sponsor_rules, polish_post, receipt_to_fields, write_post
 from services.media import PHOTO_TYPES, make_magazine_thumbnail, prepare_images, process_photo
 from services.naver_api import blog_search, naver_local
 from services.storage import load_data
 from ui.photo_board import photo_board, queue_board_changes
-from ui.components import (autosave_note, commit_post, current_style, finishing_tools, related_links_box,
-                           score_up_tools, show_meta, show_polish_button, show_post, title_panel)
+from ui.quality_ui import diff_panel, quality_panel
+from ui.components import (autosave_note, commit_post, current_profile, current_style, finishing_tools, recent_bodies, related_links_box,
+                           score_up_tools, show_meta, show_polish_button, show_post, sponsor_must, title_panel)
 
 
 def _competitors(kw: str, cfg, fetch: bool = False) -> list:
@@ -124,6 +129,168 @@ def review_thumbnail(post: dict, kw: str, board: dict, cfg):
                        key="rv_thumb_dl")
     return png
 
+HQ_MODE, FAST_MODE = "🌟 고품질 작성 (추천)", "⚡ 빠른 작성"
+SKIP, OWN = "건너뛰기", "✏️ 직접 입력"
+
+
+def _aligned_images(files, vision: bool) -> list:
+    """사진 기록(P01…)과 같은 순서의 이미지 목록. 못 연 사진은 None"""
+    if not vision:
+        return []
+    out = []
+    for f in files:
+        got = prepare_images([f])
+        out.append(got[0] if got else None)
+    return out
+
+
+def _cfg_ask(cfg):
+    return lambda system, user, **kw: ask(cfg, system, user, **kw)
+
+
+def _estimate_calls(n_photos: int, vision: bool) -> str:
+    if vision and n_photos > 8:
+        a = -(-n_photos // 8) + 1
+        first = f"사진 분석 {a - 1}번 + 기획 1번"
+    else:
+        a = 1
+        first = "사진 분석·기획 1번" if (vision and n_photos) else "기획 1번"
+    return f"AI 약 {a + 2}~{a + 3}번 ({first} · 원고 1번 · 편집 1~2번)"
+
+
+def _interview_ui(cfg, demo, has_ai, inp_fn, hq: bool, vision: bool, records, images_fn, kw_ready: bool) -> list:
+    """🙋 차별화 인터뷰 (0~3문항, 보기 + 직접 입력 + 건너뛰기) → 답변 목록 'Q. … / A. …'"""
+    st.markdown("**🙋 AI 인터뷰** — 이 글을 다른 후기와 다르게 만들 질문만 0~3개 드려요. 모르면 건너뛰세요.")
+    if st.button("질문 받기", disabled=not kw_ready):
+        try:
+            if demo or not has_ai:
+                got = {"enough": False, "questions": [{"q": q, "options": [], "why": ""} for q in DEMO_QUESTIONS[:3]]}
+            else:
+                inp = inp_fn()
+                analyses = None
+                with st.spinner("메모·사진·상위 글을 보고 질문을 고르는 중..."):
+                    if hq and vision and records:          # 고품질: 사진 분석을 먼저 (결과는 원고 만들 때 그대로 재사용)
+                        from domain.pipeline import analyze_photos
+                        analyses, _ = analyze_photos(_cfg_ask(cfg), records, images_fn(), True,
+                                                     st.session_state.setdefault("_photo_ai_cache", {}), cfg.model)
+                    got = smart_questions(_cfg_ask(cfg), inp, analyses)
+            st.session_state["interview_qs"] = got["questions"]
+            st.session_state["interview_enough"] = got.get("enough")
+            for i in range(10):
+                for k in (f"ans_{i}", f"ans_txt_{i}"):
+                    st.session_state.pop(k, None)
+        except Exception as e:
+            st.error(f"질문 만들기 실패: {e}")
+    qs = st.session_state.get("interview_qs", [])
+    if st.session_state.get("interview_enough") and not qs:
+        st.caption("✅ 재료가 충분해서 더 물어볼 게 없어요. 바로 원고를 만들어도 돼요.")
+    answers = []
+    for i, q in enumerate(qs):
+        if isinstance(q, str):                                  # 예전 형식(문자열 질문)
+            q = {"q": q, "options": [], "why": ""}
+        if q.get("options"):
+            pick = st.radio(q["q"], q["options"] + [OWN, SKIP], index=len(q["options"]) + 1, key=f"ans_{i}",
+                            horizontal=True, help=q.get("why") or None)
+            a = st.text_input("직접 입력", key=f"ans_txt_{i}", label_visibility="collapsed",
+                              placeholder="직접 답 쓰기") if pick == OWN else ("" if pick == SKIP else pick)
+        else:
+            a = st.text_input(q["q"], key=f"ans_txt_{i}", placeholder="모르면 비워두기 (건너뛰기)", help=q.get("why") or None)
+        if a and a.strip():
+            answers.append(f"Q. {q['q']}\nA. {a.strip()}")
+    if qs:
+        st.caption("답하지 않은 질문의 내용은 원고에 경험으로 쓰지 않아요.")
+    return answers
+
+
+def _show_pipeline(post: dict):
+    """고품질 작성 결과: 단계별 비용 · 글 기획 · 사진 분석 · 확인 후보"""
+    pipe, pp = post.get("_pipeline"), post.get("_photo_plan")
+    if pipe:
+        t = pipe["total"]
+        st.caption(f"🧭 {pipe['mode']} 작성 · AI {t['calls']}번 · {t['seconds']}초"
+                   + (f" · 토큰 입력 {t['tokens_in']:,} / 출력 {t['tokens_out']:,}" if t.get("tokens_in") else "")
+                   + (f" · 사진 {t['images']}장 전송" if t.get("images") else ""))
+    if not pp:
+        return
+    plan, rep = pp["plan"], pp["report"]
+    with st.expander(f"🧭 글 기획 — 관점: {plan.get('angle')} · 섹션 {len(plan.get('sections', []))}개"):
+        if plan.get("_fallback"):
+            st.warning("AI 기획 응답을 읽지 못해 사진 순서대로 기본 구성을 썼어요.")
+        st.markdown(f"**핵심 소재** {plan.get('core', '-')}  \n**도입** {plan.get('intro', '-')}  \n**마무리** {plan.get('ending', '-')}")
+        files = pp.get("files") or {}
+        for i, sec in enumerate(plan.get("sections", []), 1):
+            st.markdown(f"{i}. **{sec['title']}** · {LAYOUT_LABEL.get(sec['layout'], sec['layout'])}"
+                        + (" · " + ", ".join(f"{p} {files.get(p, '')}".strip() for p in sec["photos"]) if sec["photos"] else ""))
+        if plan.get("experiences"):
+            st.markdown("**근거 있는 경험**  \n" + "  \n".join(
+                f"· {e.get('fact', '')} `{e.get('source', '')}`" if isinstance(e, dict) else f"· {e}" for e in plan["experiences"]))
+        f = plan.get("facts") or {}
+        if f.get("ordered") or f.get("menu_board"):
+            st.caption("먹은 메뉴: " + (", ".join(x.get("menu", "") for x in f.get("ordered", []) if isinstance(x, dict)) or "-")
+                       + " · 메뉴판에만 있음: " + (", ".join(x.get("menu", "") for x in f.get("menu_board", []) if isinstance(x, dict)) or "-"))
+        fixes = []
+        if rep.get("missing"):
+            fixes.append(f"기획에서 빠진 사진 {len(rep['missing'])}장을 비슷한 섹션에 넣었어요")
+        if rep.get("duplicate"):
+            fixes.append(f"두 번 배정된 사진 {len(rep['duplicate'])}장을 한 번으로")
+        if rep.get("split"):
+            fixes.append(f"사진이 4장 이상 몰린 섹션 {rep['split']}곳을 나눴어요")
+        if fixes:
+            st.caption("🔧 " + " · ".join(fixes))
+        if plan.get("excluded"):
+            st.caption("💡 빼도 될 것 같은 사진(직접 고른 사진이라 원고에는 남겨 뒀어요): "
+                       + ", ".join(f"{e['file']}({e['reason']})" for e in plan["excluded"]))
+    an = pp.get("analyses") or {}
+    if an:
+        with st.expander(f"🔍 사진 분석 {len(an)}장"
+                         + (f" · 캐시 재사용 {pp['info'].get('cached')}장" if (pp.get("info") or {}).get("cached") else "")):
+            rows = []
+            for pid, a in sorted(an.items()):
+                rows.append({"사진": f"{pid} {(pp.get('files') or {}).get(pid, '')}".strip(), "상태": a.get("status", "분석됨"), "종류": a.get("type", ""), "메뉴": a.get("menu", ""),
+                             "읽은 글자": a.get("text", ""), "보이는 것": a.get("visible", ""),
+                             "확신": a.get("confidence", "")})
+            st.dataframe(rows, hide_index=True, width="stretch")
+            st.caption("사진에서는 '보이는 것'만 뽑아요. 맛·향·직원·웨이팅은 사진으로 알 수 없어서 메모·인터뷰에 있을 때만 써요.")
+    if post.get("확인후보") and post["확인후보"].strip() not in ("없음", "- 없음"):
+        with st.expander("🙋 확인이 필요한 내용 (본문에는 넣지 않았어요)", expanded=True):
+            st.markdown(post["확인후보"])
+            st.caption("실제로 그랬다면 '본문 직접 고치기'에서 내 말로 넣어 주세요. 확인 안 된 감상은 넣지 않는 게 안전해요.")
+
+
+def _compare_panel(cfg, post, pkw, kw, sub_kws, post_type, info, full_memo, photos, style, guide, photo_names,
+                   photo_notes, images, lo, hi, evidence):
+    """🧪 같은 입력으로 v2.1 방식 원고를 만들어 v3.0 원고와 지표 비교"""
+    with st.expander("🧪 v2.1 vs v3.0 비교 (같은 사진·메모)"):
+        st.caption("같은 입력으로 v2.1 방식(고정 순서·사진마다 설명) 원고를 1번 더 만들어 규칙 지표로 나란히 비교해요. AI 1번 더 써요.")
+        if st.button("v2.1 방식으로도 써 보기", key="cmp_run", disabled=not cfg.ai_ready):
+            with st.spinner("v2.1 방식 원고를 쓰는 중..."):
+                try:
+                    up = build_user_prompt(kw, sub_kws, post_type, info, full_memo, photos, _competitors(kw, cfg),
+                                           style, guide, photo_names, can_see_photos=bool(images), photo_notes=photo_notes)
+                    system = REVIEW_PROMPT_V21.replace("{lo}", f"{lo:,}").replace("{hi}", f"{hi:,}")
+                    st.session_state["cmp_v21"] = {"post": write_post(cfg, up, system, kw, temperature=0.5, images=images),
+                                                   "for": post.get("_ai_original", "")[:200]}
+                except Exception as e:
+                    st.error(f"v2.1 원고 생성 실패: {e}")
+        old = st.session_state.get("cmp_v21")
+        if not old:
+            return
+        if old["for"] != post.get("_ai_original", "")[:200]:
+            st.caption("지금 원고와 다른 입력으로 만든 비교본이에요. 다시 눌러 주세요.")
+            return
+        intros, closings = recent_openings(recent_bodies(exclude=post["본문"], same_as=post))
+        ctx = {"evidence": evidence, "memo": full_memo, "info": info, "photo_names": photo_names,
+               "recent_intros": intros, "recent_closings": closings, "profile": current_profile(cfg)}
+        st.dataframe(compare_versions(old["post"], post, pkw, ctx), hide_index=True, width="stretch")
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**v2.1**")
+            st.code(old["post"]["본문"], language=None, wrap_lines=True)
+        with c2:
+            st.markdown("**v3.0 (지금 원고)**")
+            st.code(post["본문"], language=None, wrap_lines=True)
+
+
 def render(cfg):
     demo, has_ai, has_naver = cfg.demo, cfg.has_ai, cfg.has_naver
     provider, nv_id, nv_sec, nv_kind = cfg.provider, cfg.nv_id, cfg.nv_sec, cfg.nv_kind
@@ -158,6 +325,7 @@ def render(cfg):
                            "(캡처·편집본은 시각이 지워져 있어요).")
         photo_names = [f.name for f in files]
         photo_notes = board["notes"]
+        records = photo_records(files, photo_notes, board.get("meta"))
         if all_photos:
             st.caption(f"원고에 쓸 사진 {len(files)}장 · " + ("Gemini·Claude는 사진을 직접 보고 써요 (메뉴판 가격도 읽어요)."
                                                         if provider != "Groq" else
@@ -256,24 +424,22 @@ def render(cfg):
                          help="안 눌러도 인터뷰·원고 만들기 때 자동으로 불러와요."):
                 competitors = _competitors(kw, cfg, fetch=True)
 
-        # ── 인터뷰 ──
-        st.markdown("**🙋 AI 인터뷰** — 한두 단어씩만 답해도 재료가 풍부해져요.")
-        if st.button("질문 받기", disabled=not kw):
-            try:
-                if demo or not has_ai:
-                    qs = DEMO_QUESTIONS
-                else:
-                    qs = interview_questions(cfg, kw, post_type, memo, _competitors(kw, cfg, fetch=True))
-                st.session_state["interview_qs"] = qs
-                for i in range(10):
-                    st.session_state.pop(f"ans_{i}", None)
-            except Exception as e:
-                st.error(f"질문 만들기 실패: {e}")
-        answers = []
-        for i, q in enumerate(st.session_state.get("interview_qs", [])):
-            a = st.text_input(q, key=f"ans_{i}", placeholder="모르면 비워두기")
-            if a.strip():
-                answers.append(f"Q. {q}\nA. {a.strip()}")
+        # ── 작성 방식 + 인터뷰 ──
+        mode = st.radio("작성 방식", [HQ_MODE, FAST_MODE], horizontal=True, key="write_mode",
+                        help="고품질: 사진 분석·글 기획 → 원고 → 사람처럼 편집 (AI 여러 번). 빠른: 원고 1번 (v2.1 방식).")
+        hq = mode == HQ_MODE
+        vision = cfg.can_see_photos
+        st.caption(_estimate_calls(len(files), vision) if hq else "AI 1번 (원고만)")
+        if hq and files and not vision:
+            st.caption("⚠️ 지금 모델은 사진을 볼 수 없어요. 사진 내용은 분석하지 않고 파일명·메모로만 기획해요.")
+        info_now = lambda: {"가게 이름": st.session_state.get("f_shop", ""), "주소/가는 법": st.session_state.get("f_addr", ""),
+                            "카테고리": st.session_state.get("f_cat", ""), "영업시간": st.session_state.get("f_hours", ""),
+                            "메뉴/가격": st.session_state.get("f_menu", ""), "주차/웨이팅": st.session_state.get("f_park", ""),
+                            "동행/목적": st.session_state.get("f_who", "")}
+        inp_for_q = lambda: {"kw": kw, "post_type": post_type, "info": info_now(), "memo": memo, "records": records,
+                             "competitors": _competitors(kw, cfg, fetch=bool(kw))}
+        answers = _interview_ui(cfg, demo, has_ai, inp_for_q, hq, vision, records,
+                                lambda: _aligned_images(files, vision), bool(kw))
 
         use_my_style = st.toggle("✍️ 내 블로그 말투로 쓰기", value=True, key="use_style")
         style, guide = "", ""
@@ -350,6 +516,43 @@ def render(cfg):
                         if not demo:
                             st.warning("AI 키가 없어서 예시 원고를 보여드려요.")
                         commit_post("post", parse_post(demo_post(kw)), kw)
+                    elif hq:
+                        sp = st.session_state.get("_sponsor_active")
+                        st.session_state["review_evidence_sp"] = f"\n\n[체험단 필수 문구]\n{sp['대가표시']}" if sp else ""
+                        intros, closings = recent_openings(recent_bodies())
+                        inp = {"kw": kw, "sub_kws": sub_kws, "post_type": post_type, "info": info, "memo": memo.strip(),
+                               "answers": "\n".join(answers), "records": records,
+                               "images": _aligned_images(files, vision), "vision": vision and bool(files),
+                               "model": cfg.model, "style": guide, "competitors": _competitors(kw, cfg, fetch=True),
+                               "sponsor": {k: v for k, v in (sp or {}).items() if k != "crm"} or None,
+                               "lo": lo, "hi": hi, "recent_intros": intros, "recent_closings": closings}
+                        h = input_hash(inp)
+                        state = st.session_state.get("pipe_state")
+                        if not state or state.get("hash") != h:
+                            state = new_state(h)
+                        st.session_state["pipe_state"] = state
+                        ev = evidence + st.session_state["review_evidence_sp"]
+                        edit_fn = lambda p: polish_post(cfg, p, ev, kw, None, mode="review", style=guide,
+                                                        must=sponsor_must(), recent_intros=intros, recent_closings=closings)
+                        with st.status("고품질 원고를 만드는 중...", expanded=True) as box:
+                            done = [STAGES.index(x) for x in STAGES if x[0] in state["stages"]]
+                            for i, (key, label) in enumerate(STAGES):
+                                if key in state["stages"]:
+                                    st.write(f"✅ {label} (이전 결과 사용)")
+
+                            def note(key, label):
+                                st.write(f"⏳ {label}...")
+                            try:
+                                post_hq = run_hq(_cfg_ask(cfg), inp, state, edit_fn=edit_fn,
+                                                 cache=st.session_state.setdefault("_photo_ai_cache", {}), notify=note)
+                                box.update(label="고품질 원고 완성", state="complete", expanded=False)
+                            except StageError as se:
+                                box.update(label=f"{se}", state="error")
+                                raise
+                            del done
+                        st.session_state["last_prompt"] = state["stages"]["write"]["prompt"]
+                        st.session_state["last_system"] = state["stages"]["write"]["system"]
+                        commit_post("post", post_hq, kw)
                     else:
                         up = build_user_prompt(kw, sub_kws, post_type, info, full_memo, photos,
                                                _competitors(kw, cfg, fetch=True),
@@ -357,14 +560,7 @@ def render(cfg):
                                                photo_notes=photo_notes)
                         sp = st.session_state.get("_sponsor_active")
                         if sp:
-                            up += ("\n\n[체험단 원고 조건 — 반드시 지킬 것]\n"
-                                   f"- 글 첫 부분(인사 바로 다음)에 이 문구를 그대로 넣어라: {sp['대가표시']}\n"
-                                   f"- 필수 키워드(제목·본문에 자연스럽게): {', '.join(sp['필수키워드']) or '없음'}\n"
-                                   f"- 필수 링크(본문 끝 방문 정보에): {', '.join(sp['필수링크']) or '없음'}\n"
-                                   f"- 필수 문구: {', '.join(sp['필수문구']) or '없음'}\n"
-                                   f"- 금지 표현(절대 쓰지 마): {', '.join(sp['금지표현']) or '없음'}\n"
-                                   f"- 기타: {', '.join(sp.get('기타') or []) or '없음'}\n"
-                                   "- 체험단이어도 메모·사진에 없는 칭찬이나 과장은 쓰지 마.")
+                            up += sponsor_text(sp)
                             evidence_sp = f"\n\n[체험단 필수 문구]\n{sp['대가표시']}"
                         else:
                             evidence_sp = ""
@@ -372,23 +568,61 @@ def render(cfg):
                         system = REVIEW_PROMPT.replace("{lo}", f"{lo:,}").replace("{hi}", f"{hi:,}")
                         st.session_state["last_prompt"] = up
                         st.session_state["last_system"] = system
-                        commit_post("post", write_post(cfg, up, system, kw, temperature=0.5, images=images), kw)
+                        fast = write_post(cfg, up, system, kw, temperature=0.5, images=images)
+                        m = fast.get("_meta", {})
+                        fast["_pipeline"] = {"mode": "빠른", "stages": [], "failed": None,
+                                             "total": {"calls": 1, "seconds": m.get("seconds", 0),
+                                                       "tokens_in": (m.get("usage") or {}).get("in", 0),
+                                                       "tokens_out": (m.get("usage") or {}).get("out", 0),
+                                                       "images": m.get("images_sent", 0)}}
+                        commit_post("post", fast, kw)
                     st.session_state["post_photos"] = photos
+                except StageError as e:
+                    done = [lab for k, lab in STAGES if k in (st.session_state.get("pipe_state") or {}).get("stages", {})]
+                    st.error(f"원고 생성 실패 — {e}")
+                    st.info("끝난 단계(" + (", ".join(done) or "없음") + ")는 저장해 뒀어요. 입력을 바꾸지 않고 "
+                            "'🪄 원고 만들기'를 다시 누르면 실패한 단계부터 이어서 해요. 입력한 내용은 그대로예요.")
                 except Exception as e:
-                    st.error(f"원고 생성 실패: {e}")
+                    st.error(f"원고 생성 실패: {e} — 입력한 내용은 그대로예요.")
 
         post = st.session_state.get("post")
         if post:
             pkw = st.session_state.get("post_kw", kw)
             show_meta(post)
+            _show_pipeline(post)
             autosave_note()
             sp = st.session_state.get("_sponsor_active")
             sp_checks = sponsor_checks(post["본문"], post["제목목록"], sp, len(photo_names) or
                                        quality_check(post["본문"], pkw, 0)["사진 표시"]) if sp else None
             q = show_post(post, pkw, "review", st.session_state.get("post_photos", photos), lo, sp_checks)
+            if photo_names:
+                u = photo_usage(post["본문"], photo_names, [f.name for f in all_photos])
+                msg = []
+                if u["missing"]:
+                    msg.append(f"고른 사진 중 본문에 없는 사진 {len(u['missing'])}장: {', '.join(u['missing'][:6])}")
+                if u["duplicate"]:
+                    msg.append(f"두 번 이상 들어간 사진: {', '.join(u['duplicate'])}")
+                if u["unknown"]:
+                    msg.append(f"올리지 않은 파일명: {', '.join(u['unknown'][:4])}")
+                if msg:
+                    st.warning("📷 사진 사용 확인 — " + " · ".join(msg))
+                else:
+                    st.caption(f"📷 고른 사진 {len(photo_names)}장이 본문에 한 번씩 모두 들어갔어요"
+                               + (f" · 보드에서 뺀 사진 {len(u['unused_uploaded'])}장은 ZIP의 99_후보로 들어가요"
+                                  if u["unused_uploaded"] else ""))
             score_up_tools("post", "last_prompt", "last_system", pkw, q,
                            max(8, min(st.session_state.get("post_photos", photos) or 8, 15)), False, images=images)
             show_polish_button("post", evidence + st.session_state.get("review_evidence_sp", ""), pkw, images)
+            intros_q, closings_q = recent_openings(recent_bodies(exclude=post["본문"], same_as=post))
+            quality_panel("post", pkw, {
+                "evidence": evidence + st.session_state.get("review_evidence_sp", ""), "memo": full_memo, "info": info,
+                "profile": current_profile(cfg), "style": guide, "competitors": _competitors(pkw, cfg),
+                "photo_names": photo_names,
+                "photo_usage": photo_usage(post["본문"], photo_names) if photo_names else None,
+                "recent_intros": intros_q, "recent_closings": closings_q, "must": sponsor_must()}, commit_post)
+            diff_panel("post")
+            _compare_panel(cfg, post, pkw, kw, sub_kws, post_type, info, full_memo, photos, style, guide, photo_names,
+                           photo_notes, images, lo, hi, evidence)
             related_links_box("post", pkw)
 
             with st.form("rewrite"):

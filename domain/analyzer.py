@@ -203,7 +203,7 @@ def readiness(post: dict, kw: str, q: dict, photos_target: int, target_lo: int =
         (3 <= q["키워드 반복"] <= 7, f"키워드 반복 {q['키워드 반복']}회 (3~7회)", 10),
         (bool(titles) and kw.replace(" ", "") in titles[0].replace(" ", "")[:20], "제목 앞쪽에 메인 키워드", 10),
         (n_photo >= need_photo, f"사진·이미지 {n_photo}장 (권장 {need_photo}장↑)", 10),
-        (q["사진 최대 연속"] <= 2, "사진 2장 이하로 나눠 배치", 10),
+        (q["사진 최대 연속"] <= 3, "사진 3장 이하로 나눠 배치", 10),
         (not q["직접 채울 빈칸"], f"확인 필요 빈칸 {len(q['직접 채울 빈칸'])}곳", 15),
         (not q["AI 말투"], f"AI 말투 {len(q['AI 말투'])}건", 10),
         (not q["예전 글과 겹침"], f"예전 글과 겹치는 문장 {len(q['예전 글과 겹침'])}개", 15),

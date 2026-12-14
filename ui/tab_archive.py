@@ -10,6 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from config import C, PAGE_INFO, PAGE_REVIEW, STATUSES
+from ui.performance_ui import performance_section
 from domain.analyzer import MATCH_STATUSES, match_published, rank_label, sponsor_deadlines, sponsor_value_by_month
 from services.naver_api import blog_rss, check_rank, my_recent_posts
 from services.storage import (delete_draft, load_data, new_post_record, new_sponsor_record, normalize_data,
@@ -157,6 +158,7 @@ def render(cfg):
 
     _drafts_section(data, cfg)
     _sponsor_dashboard(data)
+    performance_section(data, save_data)
 
     published = [p_ for p_ in posts if p_["status"] == "발행 완료" and p_.get("keyword")]
     top10 = sum(1 for p_ in published if p_["ranks"] and (p_["ranks"][-1].get("rank") or 101) <= 10)

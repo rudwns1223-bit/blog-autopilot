@@ -107,8 +107,8 @@ STATUSES = ["방문 예정", "초안", "사진 넣는 중", "발행 완료", "�
 
 
 # 상단 화면 이동 메뉴 (순서 = 화면 순서)
-PAGES = ["🔥 주제 발굴", "✍️ 방문 후기", "📚 정보성 글", "🗂 보관함", "📅 시즌 캘린더", "📌 운영 가이드"]
-PAGE_DISCOVER, PAGE_REVIEW, PAGE_INFO, PAGE_ARCHIVE, PAGE_CALENDAR, PAGE_GUIDE = PAGES
+PAGES = ["🔥 주제 발굴", "✍️ 방문 후기", "📚 정보성 글", "🗂 보관함", "🧠 내 문체", "📅 시즌 캘린더", "📌 운영 가이드"]
+PAGE_DISCOVER, PAGE_REVIEW, PAGE_INFO, PAGE_ARCHIVE, PAGE_STYLE, PAGE_CALENDAR, PAGE_GUIDE = PAGES
 
 SEASON_EVENTS = [  # (월, 일, 이름, 키워드) — 날짜가 매년 같은 날만
     (1, 1, "신정·새해", ["신년 모임 장소", "새해 브런치"]),

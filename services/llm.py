@@ -32,10 +32,13 @@ def extract_json(text: str, kind: str = "object"):
     m = re.search(pat, strip_think(text), flags=re.S)
     if not m:
         return None
-    try:
-        return json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return None
+    raw = m.group(0)
+    for cand in (raw, re.sub(r",\s*([}\]])", r"\1", raw)):          # 끝에 쉼표가 남은 흔한 실수도 고쳐서 한 번 더
+        try:
+            return json.loads(cand)
+        except json.JSONDecodeError:
+            continue
+    return None
 
 
 def _post_with_retry(do_request, label: str, retries: int = 2, notify=_noop):
@@ -91,17 +94,16 @@ def _gemini(model, api_key, system, user, temperature, max_tokens, images, searc
     cand = cands[0]
     text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []) if not p.get("thought"))
     chunks = cand.get("groundingMetadata", {}).get("groundingChunks", []) or []
+    um = j.get("usageMetadata") or {}
     meta = {"model": m, "search_requested": search, "search_used": srch,
             "sources": [{"title": c["web"].get("title", ""), "uri": c["web"].get("uri", "")}
-                        for c in chunks if "web" in c]}
+                        for c in chunks if "web" in c],
+            "usage": {"in": um.get("promptTokenCount"), "out": um.get("candidatesTokenCount")}}
     return text, meta
 
 
-def call_llm(provider: str, model: str, api_key: str, system: str, user: str,
-             temperature: float = 0.5, max_tokens: int = 6000, images: list = None,
-             search: bool = False, fallback: bool = True, notify=_noop) -> tuple:
-    """AI 한 번 호출 → (답 텍스트, meta). notify(msg)는 재시도 안내용 콜백(화면 토스트 등)."""
-    meta = {"model": model, "search_requested": search, "search_used": False, "sources": []}
+def _call(provider, model, api_key, system, user, temperature, max_tokens, images, search, fallback, notify) -> tuple:
+    meta = {"model": model, "search_requested": search, "search_used": False, "sources": [], "usage": {}}
     if provider == "Gemini":
         return _gemini(model, api_key, system, user, temperature, max_tokens, images, search, fallback, notify)
     if provider == "Groq":
@@ -118,7 +120,10 @@ def call_llm(provider: str, model: str, api_key: str, system: str, user: str,
             json=body, timeout=120), "Groq", notify=notify)
         if r.status_code >= 400:
             raise RuntimeError(f"Groq 오류 {r.status_code}: {r.text[:300]}")
-        return r.json()["choices"][0]["message"]["content"] or "", meta
+        j = r.json()
+        u = j.get("usage") or {}
+        meta["usage"] = {"in": u.get("prompt_tokens"), "out": u.get("completion_tokens")}
+        return j["choices"][0]["message"]["content"] or "", meta
     # Claude
     content = [{"type": "text", "text": user}]
     for name, b64 in images or []:
@@ -133,7 +138,29 @@ def call_llm(provider: str, model: str, api_key: str, system: str, user: str,
         timeout=120), "Claude", notify=notify)
     if r.status_code >= 400:
         raise RuntimeError(f"Claude 오류 {r.status_code}: {r.text[:300]}")
-    return "".join(b.get("text", "") for b in r.json().get("content", [])), meta
+    j = r.json()
+    u = j.get("usage") or {}
+    meta["usage"] = {"in": u.get("input_tokens"), "out": u.get("output_tokens")}
+    return "".join(b.get("text", "") for b in j.get("content", [])), meta
+
+
+def supports_vision(provider: str) -> bool:
+    """사진을 직접 볼 수 있는 모델인지 (Groq 텍스트 모델은 못 봐요)"""
+    return provider in ("Gemini", "Claude")
+
+
+def call_llm(provider: str, model: str, api_key: str, system: str, user: str,
+             temperature: float = 0.5, max_tokens: int = 6000, images: list = None,
+             search: bool = False, fallback: bool = True, notify=_noop) -> tuple:
+    """AI 한 번 호출 → (답 텍스트, meta). notify(msg)는 재시도 안내용 콜백(화면 토스트 등).
+    meta = {model, search_requested, search_used, sources, usage{in,out}, seconds, images_sent}"""
+    sent = len(images or []) if supports_vision(provider) else 0
+    t0 = time.time()
+    text, meta = _call(provider, model, api_key, system, user, temperature, max_tokens,
+                       images if sent else None, search, fallback, notify)
+    meta["seconds"] = round(time.time() - t0, 1)
+    meta["images_sent"] = sent
+    return text, meta
 
 
 # ════════════════════════════════════════════════════════════════
