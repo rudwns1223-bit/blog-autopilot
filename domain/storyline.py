@@ -9,7 +9,8 @@ import re
 ANGLES = ["방문 계기", "대표 메뉴", "의외의 발견", "가성비·가격", "재방문", "데이트·모임", "장단점 비교", "방문 팁"]
 LAYOUTS = ("single", "collage", "sequence", "text")
 LAYOUT_LABEL = {"single": "1장", "collage": "2장 나란히", "sequence": "연속 사진", "text": "사진 없는 문단"}
-VISION_BATCH = 8
+VISION_BATCH = 4          # 사진 분석 1번에 보내는 장수 (많으면 응답이 180초를 넘기 쉬워요)
+MERGE_MAX = 3            # 이 장수 이하면 분석+기획을 AI 1번으로
 NOT_VISIBLE = re.compile(r"(맛있|맛이|달콤|짭짤|고소|향긋|냄새|향이|부드럽|바삭|쫄깃|촉촉|뜨거|따뜻|직원|사장|친절|웨이팅|대기|손님이\s?많)")
 
 

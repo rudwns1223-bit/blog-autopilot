@@ -3,8 +3,10 @@ domain/pipeline.py — 방문 후기 다단계 파이프라인 (v3.0)
 
 빠른 작성 : 원고 1번 (v2.1과 같은 방식, 개선된 REVIEW_PROMPT)
 고품질 작성: ① 사진 분석+글 기획 → ② 기획대로 원고 → ③ 사람처럼 편집(사실 보존 검사)
-  - 사진 8장 이하 + 사진을 볼 수 있는 모델: ①을 AI 1번으로 (분석과 기획을 같이)
-  - 9장 이상: 8장씩 나눠 분석 → 기획은 글자만으로 1번
+  - 사진 3장 이하 + 사진을 볼 수 있는 모델: ①을 AI 1번으로 (분석과 기획을 같이). 시간 초과면 자동으로 나눠서 다시
+  - 4장 이상: 4장씩 나눠 분석(1024px) → 기획은 글자만으로 1번
+    한 묶음이 시간 초과·오류면 1장씩 다시, 그래도 안 되면 그 사진만 '분석 실패'로 두고 계속 (단계 전체를 멈추지 않음)
+    분석이 끝난 사진은 바로 캐시 → 다시 눌러도 그 사진은 다시 보내지 않음
   - 사진을 못 보는 모델(Groq): 분석 없이 파일명·메모로만 기획 ('미분석'으로 표시, 사진 내용을 지어내지 않음)
   - 단계마다 결과를 state에 저장 → 중간에 실패해도 끝난 단계는 남고, 다시 누르면 실패한 단계부터 이어서
   - 같은 사진의 분석 결과는 (사진 지문, 모델)로 캐시 → 인터뷰·재생성 때 다시 분석하지 않음
@@ -18,7 +20,7 @@ from config import POST_TYPES
 from domain.parser import parse_post
 from domain.prompts import (ANALYZE_PLAN_PROMPT, PHOTO_ANALYSIS_PROMPT, PLAN_PROMPT, REVIEW_V3_PROMPT,
                             SMART_INTERVIEW_PROMPT)
-from domain.storyline import (ANGLES, batches, normalize_plan, parse_analyses, plan_text, records_text,
+from domain.storyline import (ANGLES, MERGE_MAX, batches, normalize_plan, parse_analyses, plan_text, records_text,
                               validate_storyline)
 from services.llm import extract_json
 
@@ -67,12 +69,14 @@ class _Meter:
 
 def _json(ask, system, user, kind, **kw):
     """JSON 응답 → 파싱 실패하면 'JSON만 다시' 1번 더 (그래도 실패하면 None)"""
+    kw.setdefault("json_mode", True)
     raw, _ = ask(system, user, **kw)
     got = extract_json(raw, kind)
     if got is None:
         kw.pop("images", None)
         raw2, _ = ask("앞의 응답을 지시한 JSON 형식으로만 다시 출력해. 설명·코드블록 없이 JSON만.",
-                      f"[지시]\n{system[-1500:]}\n\n[앞의 응답]\n{raw[:6000]}", temperature=0.0, max_tokens=kw.get("max_tokens", 4000))
+                      f"[지시]\n{system[-1500:]}\n\n[앞의 응답]\n{raw[:6000]}", temperature=0.0,
+                      max_tokens=kw.get("max_tokens", 4000), json_mode=True)
         got = extract_json(raw2, kind)
     return got
 
@@ -109,13 +113,29 @@ def analyze_photos(ask, records: list, images: list, vision: bool, cache: dict, 
         else:
             todo.append((r, img))
     cached = len(out)
-    n_batches, missing = 0, []
-    for chunk in batches(todo):
+    n_batches, missing, failed = 0, [], []
+
+    def run(chunk):
         recs = [r for r, _ in chunk]
         got = _json(ask, PHOTO_ANALYSIS_PROMPT, "사진마다 분석해줘. id는 라벨의 P번호를 그대로.\n" +
                     "\n".join(f"- {r['id']} · {r['file']}" + (f" (내 메모: {r['memo']})" if r.get("memo") else "") for r in recs),
-                    "array", temperature=0.2, max_tokens=4000, images=_labeled(recs, [i for _, i in chunk]))
+                    "array", temperature=0.2, max_tokens=600 * len(recs) + 400, timeout=120,
+                    images=_labeled(recs, [i for _, i in chunk]))
+        return recs, got
+
+    queue = list(batches(todo))
+    while queue:
+        chunk = queue.pop(0)
         n_batches += 1
+        try:
+            recs, got = run(chunk)
+        except Exception as e:                       # 시간 초과·서버 오류 → 1장씩 다시, 1장도 안 되면 그 사진만 실패
+            if len(chunk) > 1:
+                queue = [[c] for c in chunk] + queue
+            else:
+                out[chunk[0][0]["id"]] = {"status": "분석 실패", "error": str(e)[:120]}
+                failed.append(chunk[0][0]["id"])
+            continue
         parsed, miss = parse_analyses(got, [r["id"] for r in recs])
         for r in recs:
             if r["id"] in parsed:
@@ -125,7 +145,7 @@ def analyze_photos(ask, records: list, images: list, vision: bool, cache: dict, 
             else:
                 out[r["id"]] = {"status": "분석 실패"}
         missing += miss
-    return out, {"batches": n_batches, "cached": cached, "missing": missing}
+    return out, {"batches": n_batches, "cached": cached, "missing": missing, "failed": failed}
 
 
 def fallback_plan(records: list, analyses: dict, memo: str) -> dict:
@@ -151,9 +171,12 @@ def stage_plan(ask, inp: dict, cache: dict) -> dict:
                   "\n".join(f"- {x[:80]}" for x in recent[:5] + (inp.get("recent_closings") or [])[:3])) if recent else ""
     uncached = [r for r in records if not cache.get(f"{r.get('digest')}|{inp.get('model')}")]
     plan, analyses, info = None, {}, {}
-    if vision and images and all(images) and 0 < len(records) <= 8 and uncached:   # 분석+기획 한 번에
-        got = _json(m, ANALYZE_PLAN_PROMPT, base_context(inp) + recent_txt, "object",
-                    temperature=0.3, max_tokens=7000, images=_labeled(records, images))
+    if vision and images and all(images) and 0 < len(records) <= MERGE_MAX and uncached:   # 분석+기획 한 번에
+        try:
+            got = _json(m, ANALYZE_PLAN_PROMPT, base_context(inp) + recent_txt, "object",
+                        temperature=0.3, max_tokens=6000, timeout=150, images=_labeled(records, images))
+        except Exception:
+            got = None                                   # 시간 초과 등 → 아래에서 나눠서 다시
         if isinstance(got, dict):
             analyses, miss = parse_analyses(got.get("photos"), [r["id"] for r in records])
             for r in records:
@@ -165,7 +188,8 @@ def stage_plan(ask, inp: dict, cache: dict) -> dict:
     if plan is None:
         if not analyses or all(a.get("status") for a in analyses.values()):
             analyses, info = analyze_photos(m, records, images, vision, cache, inp.get("model", ""))
-        got = _json(m, PLAN_PROMPT, base_context(inp, analyses) + recent_txt, "object", temperature=0.3, max_tokens=5000)
+        got = _json(m, PLAN_PROMPT, base_context(inp, analyses) + recent_txt, "object", temperature=0.3, max_tokens=5000,
+                    timeout=150)
         plan = got if isinstance(got, dict) and got.get("sections") is not None else None
     if plan is None:
         plan = fallback_plan(records, analyses, inp.get("memo", ""))
@@ -198,7 +222,7 @@ def stage_write(ask, inp: dict, planned: dict) -> dict:
             (f"\n\n[말투 가이드 — 이 사람의 글쓰기 습관]\n{inp['style']}" if inp.get("style") else "") +
             sponsor_text(inp.get("sponsor")) + "\n\n위 기획과 규칙대로 원고를 써줘.")
     system = REVIEW_V3_PROMPT.replace("{lo}", f"{inp.get('lo', 1500):,}").replace("{hi}", f"{inp.get('hi', 2500):,}")
-    raw, meta = m(system, user, temperature=0.55, max_tokens=8000)
+    raw, meta = m(system, user, temperature=0.55, max_tokens=8000, timeout=240)
     post = parse_post(raw)
     if not post.get("본문") or len(post["본문"]) < 80:
         raise RuntimeError("원고가 비어 있어요")

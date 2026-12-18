@@ -80,15 +80,16 @@ def file_digest(data: bytes) -> str:
     return hashlib.md5(data).hexdigest()
 
 
-def prepare_images(files) -> list:
-    """업로드 사진 → 긴 변 1600px·품질 85 JPEG(base64) 목록. 같은 사진은 다시 처리하지 않아요."""
+def prepare_images(files, max_side: int = 1600, quality: int = 85) -> list:
+    """업로드 사진 → 긴 변 1600px·품질 85 JPEG(base64) 목록. 같은 사진은 다시 처리하지 않아요.
+    고품질 작성의 사진 분석은 1024px·80으로 보내요(메뉴판 글자는 읽히고 전송량은 절반 이하)."""
     out = []
     for f in files or []:
         try:
             data = f.getvalue()
         except Exception:
             continue
-        got = _prep_one(f.name, len(data), file_digest(data), data)
+        got = _prep_one(f.name, len(data), file_digest(data), data, max_side, quality)
         if got:
             out.append(got)
     return out

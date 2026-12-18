@@ -41,11 +41,28 @@ def extract_json(text: str, kind: str = "object"):
     return None
 
 
+class _TimedOut:
+    """응답 시간 초과·연결 끊김을 '서버 붐빔(504)'처럼 다루기 위한 가짜 응답"""
+    status_code = 504
+
+    def __init__(self, why: str):
+        self.text = why
+
+    def json(self):
+        return {}
+
+
 def _post_with_retry(do_request, label: str, retries: int = 2, notify=_noop):
-    """무료 한도(429)·서버 붐빔(503 등)이면 몇 초 쉬고 최대 2번 더 시도"""
+    """무료 한도(429)·서버 붐빔(503 등)이면 몇 초 쉬고 최대 2번 더 시도
+    응답 시간 초과는 같은 요청을 다시 보내지 않아요(또 오래 걸릴 가능성이 커서 기다림만 길어짐).
+    대신 Gemini는 가벼운 모델로 1번 바꿔 보고, 파이프라인은 사진을 더 작게 나눠서 다시 보내요."""
     r = None
     for attempt in range(retries + 1):
-        r = do_request()
+        try:
+            r = do_request()
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            notify(f"⏳ {label} 응답이 너무 오래 걸려요")
+            return _TimedOut(f"응답 시간 초과·연결 끊김: {type(e).__name__}")
         if r.status_code not in RETRY_CODES or attempt == retries:
             return r
         why = "무료 한도에 걸렸어요" if r.status_code == 429 else "서버가 붐벼요"
@@ -55,7 +72,8 @@ def _post_with_retry(do_request, label: str, retries: int = 2, notify=_noop):
     return r
 
 
-def _gemini_once(model, api_key, system, user, temperature, max_tokens, images, search, notify):
+def _gemini_once(model, api_key, system, user, temperature, max_tokens, images, search, notify, timeout=180,
+                 json_mode=False):
     parts = [{"text": user}]
     for name, b64 in images or []:
         parts.append({"text": f"[사진 파일명: {name}]"})
@@ -65,15 +83,18 @@ def _gemini_once(model, api_key, system, user, temperature, max_tokens, images, 
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
     }
+    if json_mode and not search:
+        body["generationConfig"]["responseMimeType"] = "application/json"   # JSON만 → 빠르고 덜 깨져요
     if search:
         body["tools"] = [{"google_search": {}}]
     return _post_with_retry(lambda: requests.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-        json=body, timeout=180), f"Gemini({model})", retries=0 if search else 2, notify=notify)
+        json=body, timeout=timeout), f"Gemini({model})", retries=0 if search else 2, notify=notify)
 
 
-def _gemini(model, api_key, system, user, temperature, max_tokens, images, search, fallback, notify) -> tuple:
+def _gemini(model, api_key, system, user, temperature, max_tokens, images, search, fallback, notify, timeout=180,
+            json_mode=False) -> tuple:
     tries = [(model, search)]
     if search:
         tries.append((model, False))            # Google 검색 한도가 막히면 검색 없이
@@ -81,10 +102,12 @@ def _gemini(model, api_key, system, user, temperature, max_tokens, images, searc
         tries.append((GEMINI_FALLBACK, False))  # 그래도 막히면 가벼운 모델로
     r, m, srch = None, model, search
     for m, srch in tries:
-        r = _gemini_once(m, api_key, system, user, temperature, max_tokens, images, srch, notify)
+        r = _gemini_once(m, api_key, system, user, temperature, max_tokens, images, srch, notify, timeout, json_mode)
         if r.status_code in RETRY_CODES:
             continue
         break
+    if isinstance(r, _TimedOut):
+        raise TimeoutError(f"Gemini 응답 시간 초과({timeout}초) — 사진이 많거나 서버가 붐벼요")
     if r.status_code >= 400:
         raise RuntimeError(f"Gemini 오류 {r.status_code}: {r.text[:300]}")
     j = r.json()
@@ -102,10 +125,12 @@ def _gemini(model, api_key, system, user, temperature, max_tokens, images, searc
     return text, meta
 
 
-def _call(provider, model, api_key, system, user, temperature, max_tokens, images, search, fallback, notify) -> tuple:
+def _call(provider, model, api_key, system, user, temperature, max_tokens, images, search, fallback, notify,
+          timeout=None, json_mode=False) -> tuple:
     meta = {"model": model, "search_requested": search, "search_used": False, "sources": [], "usage": {}}
     if provider == "Gemini":
-        return _gemini(model, api_key, system, user, temperature, max_tokens, images, search, fallback, notify)
+        return _gemini(model, api_key, system, user, temperature, max_tokens, images, search, fallback, notify,
+                       timeout or 180, json_mode)
     if provider == "Groq":
         body = {
             "model": model, "temperature": temperature, "max_completion_tokens": max_tokens,
@@ -117,7 +142,9 @@ def _call(provider, model, api_key, system, user, temperature, max_tokens, image
         r = _post_with_retry(lambda: requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json=body, timeout=120), "Groq", notify=notify)
+            json=body, timeout=timeout or 120), "Groq", notify=notify)
+        if isinstance(r, _TimedOut):
+            raise TimeoutError("Groq 응답 시간 초과")
         if r.status_code >= 400:
             raise RuntimeError(f"Groq 오류 {r.status_code}: {r.text[:300]}")
         j = r.json()
@@ -135,7 +162,9 @@ def _call(provider, model, api_key, system, user, temperature, max_tokens, image
                  "content-type": "application/json"},
         json={"model": model, "max_tokens": max_tokens, "temperature": temperature,
               "system": system, "messages": [{"role": "user", "content": content}]},
-        timeout=120), "Claude", notify=notify)
+        timeout=timeout or 120), "Claude", notify=notify)
+    if isinstance(r, _TimedOut):
+        raise TimeoutError("Claude 응답 시간 초과")
     if r.status_code >= 400:
         raise RuntimeError(f"Claude 오류 {r.status_code}: {r.text[:300]}")
     j = r.json()
@@ -151,13 +180,15 @@ def supports_vision(provider: str) -> bool:
 
 def call_llm(provider: str, model: str, api_key: str, system: str, user: str,
              temperature: float = 0.5, max_tokens: int = 6000, images: list = None,
-             search: bool = False, fallback: bool = True, notify=_noop) -> tuple:
+             search: bool = False, fallback: bool = True, notify=_noop, timeout: int = None,
+             json_mode: bool = False) -> tuple:
     """AI 한 번 호출 → (답 텍스트, meta). notify(msg)는 재시도 안내용 콜백(화면 토스트 등).
+    timeout: 초 (기본 Gemini 180·나머지 120) · json_mode: Gemini에 JSON 응답 요청
     meta = {model, search_requested, search_used, sources, usage{in,out}, seconds, images_sent}"""
     sent = len(images or []) if supports_vision(provider) else 0
     t0 = time.time()
     text, meta = _call(provider, model, api_key, system, user, temperature, max_tokens,
-                       images if sent else None, search, fallback, notify)
+                       images if sent else None, search, fallback, notify, timeout, json_mode)
     meta["seconds"] = round(time.time() - t0, 1)
     meta["images_sent"] = sent
     return text, meta

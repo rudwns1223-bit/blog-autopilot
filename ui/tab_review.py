@@ -139,7 +139,7 @@ def _aligned_images(files, vision: bool) -> list:
         return []
     out = []
     for f in files:
-        got = prepare_images([f])
+        got = prepare_images([f], max_side=1024, quality=80)     # 분석용: 메뉴판 글자는 읽히고 전송량은 절반 이하
         out.append(got[0] if got else None)
     return out
 
@@ -149,9 +149,9 @@ def _cfg_ask(cfg):
 
 
 def _estimate_calls(n_photos: int, vision: bool) -> str:
-    if vision and n_photos > 8:
-        a = -(-n_photos // 8) + 1
-        first = f"사진 분석 {a - 1}번 + 기획 1번"
+    if vision and n_photos > 3:
+        a = -(-n_photos // 4) + 1
+        first = f"사진 분석 {a - 1}번(4장씩) + 기획 1번"
     else:
         a = 1
         first = "사진 분석·기획 1번" if (vision and n_photos) else "기획 1번"
@@ -547,7 +547,8 @@ def render(cfg):
                                                  cache=st.session_state.setdefault("_photo_ai_cache", {}), notify=note)
                                 box.update(label="고품질 원고 완성", state="complete", expanded=False)
                             except StageError as se:
-                                box.update(label=f"{se}", state="error")
+                                box.update(label=f"{STAGES[[k for k, _ in STAGES].index(se.stage)][1]} 단계에서 멈췄어요",
+                                           state="error")
                                 raise
                             del done
                         st.session_state["last_prompt"] = state["stages"]["write"]["prompt"]
@@ -579,9 +580,15 @@ def render(cfg):
                     st.session_state["post_photos"] = photos
                 except StageError as e:
                     done = [lab for k, lab in STAGES if k in (st.session_state.get("pipe_state") or {}).get("stages", {})]
+                    n_cached = len(st.session_state.get("_photo_ai_cache") or {})
+                    timed_out = isinstance(e.cause, TimeoutError) or "시간 초과" in str(e.cause)
                     st.error(f"원고 생성 실패 — {e}")
-                    st.info("끝난 단계(" + (", ".join(done) or "없음") + ")는 저장해 뒀어요. 입력을 바꾸지 않고 "
-                            "'🪄 원고 만들기'를 다시 누르면 실패한 단계부터 이어서 해요. 입력한 내용은 그대로예요.")
+                    st.info(("AI 응답이 너무 오래 걸렸어요(서버가 붐비거나 사진이 많을 때). " if timed_out else "") +
+                            ("끝난 단계: " + ", ".join(done) + ". " if done else "") +
+                            (f"분석이 끝난 사진 {n_cached}장도 저장돼 있어요. " if n_cached else "") +
+                            "입력을 바꾸지 않고 '🪄 원고 만들기'를 다시 누르면 이어서 해요. 입력한 내용은 그대로예요." +
+                            (" 계속 시간이 초과되면 사이드바에서 더 가벼운 모델(flash-lite)을 고르거나 '⚡ 빠른 작성'을 써 보세요."
+                             if timed_out else ""))
                 except Exception as e:
                     st.error(f"원고 생성 실패: {e} — 입력한 내용은 그대로예요.")
 

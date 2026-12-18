@@ -25,11 +25,12 @@ def _toast(msg: str):
 
 
 def ask(cfg: Settings, system: str, user: str, temperature: float = 0.5, max_tokens: int = 6000,
-        images: list = None, search: bool = False) -> tuple:
+        images: list = None, search: bool = False, timeout: int = None, json_mode: bool = False) -> tuple:
     """사이드바 설정(cfg)으로 AI 1회 호출 → (text, meta)"""
     return call_llm(cfg.provider, cfg.model, cfg.ai_key, system, user, temperature=temperature,
                     max_tokens=max_tokens, images=images if cfg.can_see_photos else None,
-                    search=search and cfg.provider == "Gemini", fallback=cfg.gemini_fallback, notify=_toast)
+                    search=search and cfg.provider == "Gemini", fallback=cfg.gemini_fallback, notify=_toast,
+                    timeout=timeout, json_mode=json_mode)
 
 
 def write_post(cfg: Settings, user_prompt: str, system: str, kw: str, temperature: float = 0.5,

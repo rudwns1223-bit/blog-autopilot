@@ -19,7 +19,7 @@ class FakeAI:
     def __init__(self, fail_on=None, broken_json=False, plan_photos=None):
         self.calls, self.fail_on, self.broken, self.plan_photos = [], fail_on, broken_json, plan_photos
 
-    def __call__(self, system, user, temperature=0.5, max_tokens=6000, images=None):
+    def __call__(self, system, user, temperature=0.5, max_tokens=6000, images=None, **kw):
         kind = ("analyze_plan" if "그다음 아래 규칙으로" in system else "analysis" if "사진 분석가" in system
                 else "plan" if "기획한다" in system else "write" if "[글 기획]대로" in system
                 else "interview" if "인터뷰어" in system else "repair" if "JSON 형식으로만 다시" in system else "other")
@@ -84,13 +84,13 @@ def test_validate_storyline_uses_every_photo_once():
 
 
 def test_hq_small_photos_merged_call_and_cache():
-    r = recs(4)
+    r = recs(3)
     ai, cache, state = FakeAI(), {}, new_state("x")
     post = run_hq(ai, base_inp(r), state, edit_fn=lambda p: {**p, "_edit_report": {"calls": 1}}, cache=cache)
     kinds = [k for k, _ in ai.calls]
     assert kinds == ["analyze_plan", "write"]                       # 분석+기획 1번, 쓰기 1번 (+편집은 edit_fn)
-    assert ai.calls[0][1] == 4 and ai.calls[1][1] == 0              # 쓰기 단계엔 사진을 다시 안 보냄
-    assert post["_pipeline"]["total"]["calls"] == 3 and len(cache) == 4
+    assert ai.calls[0][1] == 3 and ai.calls[1][1] == 0              # 쓰기 단계엔 사진을 다시 안 보냄
+    assert post["_pipeline"]["total"]["calls"] == 3 and len(cache) == 3
     u = photo_usage(post["본문"], [x["file"] for x in r])
     assert not u["missing"] and not u["duplicate"], u
     assert "소스가 달았는지" in post["확인후보"] and "소스가 달았는지" not in post["본문"]
@@ -105,7 +105,7 @@ def test_hq_many_photos_batched():
     ai = FakeAI()
     post = run_hq(ai, base_inp(r), new_state("x"), cache={})
     kinds = [k for k, _ in ai.calls]
-    assert kinds.count("analysis") == 3 and [n for k, n in ai.calls if k == "analysis"] == [8, 8, 3]
+    assert kinds.count("analysis") == 5 and [n for k, n in ai.calls if k == "analysis"] == [4, 4, 4, 4, 3]
     assert "plan" in kinds and "analyze_plan" not in kinds
     u = photo_usage(post["본문"], [x["file"] for x in r])
     assert not u["missing"] and not u["duplicate"], u
@@ -213,3 +213,54 @@ def test_hq_little_input_does_not_invent_experience():
     post = run_hq(spy, inp, new_state("x"))
     assert "(메모 없음)" in seen["user"]                   # 없는 경험을 채워 넣지 않고 '없음'으로 전달
     assert post["본문"]
+
+
+def test_photo_batch_timeout_retries_singly_and_keeps_going():
+    """4장 묶음이 시간 초과 → 1장씩 다시 → 계속 실패하는 1장만 '분석 실패', 단계는 끝까지 (기획·원고 진행)"""
+    r = recs(6)
+    base = FakeAI()
+
+    def flaky(system, user, images=None, **kw):
+        if images and len(images) > 1 and "사진 분석가" in system and "그다음" not in system:
+            raise TimeoutError("Gemini 응답 시간 초과(120초)")
+        if images and len(images) == 1 and "IMG_05" in images[0][0]:
+            raise TimeoutError("Gemini 응답 시간 초과(120초)")
+        return base(system, user, images=images, **kw)
+    cache = {}
+    post = run_hq(flaky, base_inp(r), new_state("x"), cache=cache)
+    an = post["_photo_plan"]["analyses"]
+    assert an["P05"]["status"] == "분석 실패" and all("status" not in an[f"P0{i}"] for i in (1, 2, 3, 4, 6))
+    assert len(cache) == 5 and post["_photo_plan"]["info"]["failed"] == ["P05"]
+    assert not photo_usage(post["본문"], [x["file"] for x in r])["missing"]
+
+
+def test_merged_call_timeout_falls_back_to_split():
+    r = recs(2)
+    base = FakeAI()
+
+    def slow_merged(system, user, **kw):
+        if "그다음 아래 규칙으로" in system:
+            raise TimeoutError("시간 초과")
+        return base(system, user, **kw)
+    post = run_hq(slow_merged, base_inp(r), new_state("x"), cache={})
+    assert [k for k, _ in base.calls][:2] == ["analysis", "plan"] and post["본문"]
+
+
+def test_timeout_is_retryable_in_http_layer(monkeypatch):
+    import requests
+    from services import llm
+    urls = []
+
+    def boom(url, *a, **k):
+        urls.append(url)
+        raise requests.exceptions.ReadTimeout("read timeout=180")
+    monkeypatch.setattr(requests, "post", boom)
+    monkeypatch.setattr(llm.time, "sleep", lambda s: None)
+    import pytest as _pt
+    with _pt.raises(TimeoutError):
+        llm.call_llm("Gemini", "gemini-x", "k", "s", "u", fallback=False)
+    assert len(urls) == 1                                           # 같은 요청은 다시 안 보냄
+    urls.clear()
+    with _pt.raises(TimeoutError):
+        llm.call_llm("Gemini", "gemini-x", "k", "s", "u", fallback=True)
+    assert len(urls) == 2 and llm.GEMINI_FALLBACK in urls[1]        # 가벼운 모델로 1번만 바꿔 봄
