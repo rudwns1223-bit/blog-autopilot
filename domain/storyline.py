@@ -28,6 +28,67 @@ def photo_records(items: list, notes: dict = None, meta: dict = None) -> list:
     return out
 
 
+BODY_MAX = 25            # 본문에 넣을 사진 최대 장수 (네이버 맛집 후기는 보통 15~30장)
+
+
+def pick_for_body(items: list, notes: dict = None, limit: int = BODY_MAX) -> list:
+    """고른 사진이 너무 많을 때 본문용으로 limit장만 — 메모 단 사진은 꼭 넣고, 나머지는 촬영 순서에서 고르게.
+    순서는 원래 순서 그대로. 빠진 사진은 ZIP의 99_후보로 가요."""
+    items = list(items or [])
+    if len(items) <= limit:
+        return items
+    notes = notes or {}
+    name = lambda it: it if isinstance(it, str) else it.name
+    must = [i for i, it in enumerate(items) if (notes.get(name(it)) or "").strip()][:limit]
+    rest = [i for i in range(len(items)) if i not in must]
+    k = limit - len(must)
+    picked = set(must)
+    if k > 0 and rest:
+        step = len(rest) / k
+        picked |= {rest[min(int(j * step + step / 2), len(rest) - 1)] for j in range(k)}
+    return [it for i, it in enumerate(items) if i in picked]
+
+
+def sample_evenly(items: list, n: int) -> list:
+    items = list(items or [])
+    if len(items) <= n:
+        return items
+    step = len(items) / n
+    return [items[int(j * step + step / 2)] for j in range(n)]
+
+
+def layout_problems(body: str, plan: dict = None, lo: int = 0) -> list:
+    """원고 배치 검사 → 고칠 점 목록 (비어 있으면 통과)
+    사진 4장 이상 연속 · 소제목 부족 · 사진 대비 글이 너무 적음 · 분량 부족"""
+    lines = [l.strip() for l in (body or "").splitlines() if l.strip()]
+    run, max_run, runs4 = 0, 0, 0
+    for l in lines:
+        if l.startswith("[📷"):
+            run += 1
+            max_run = max(max_run, run)
+        else:
+            if run >= 4:
+                runs4 += 1
+            run = 0
+    if run >= 4:
+        runs4 += 1
+    n_photo = sum(1 for l in lines if l.startswith("[📷"))
+    heads = sum(1 for l in lines if l.startswith("▶"))
+    chars = len(re.sub(r"\s", "", "\n".join(l for l in lines if not l.startswith("[📷"))))
+    out = []
+    if max_run >= 4:
+        out.append(f"사진이 최대 {max_run}장 연달아 붙어 있어요({runs4}곳). 사진은 1~3장씩 나누고, 묶음 사이마다 글 1~3문장을 넣어요.")
+    want_heads = min(3, len((plan or {}).get("sections") or [])) or (3 if n_photo >= 6 else 0)
+    if heads < want_heads:
+        out.append(f"소제목(▶)이 {heads}개뿐이에요. 기획의 섹션마다 ▶ 소제목을 붙여요.")
+    if n_photo and chars / n_photo < 45:
+        out.append(f"사진 {n_photo}장에 글이 {chars}자뿐이에요(사진 1장당 {round(chars / n_photo)}자). "
+                   "사진 묶음마다 그 장면에서 실제로 한 일·고른 이유·소감을 메모 범위 안에서 1~3문장씩 써요.")
+    if lo and chars < lo * 0.7:
+        out.append(f"본문 글이 공백 제외 {chars}자예요. 최소 {lo:,}자 이상 — 근거 없는 말로 채우지 말고, 메모·인터뷰·가게 정보·사진 분석을 빠짐없이 녹여요.")
+    return out
+
+
 def records_text(records: list, analyses: dict = None) -> str:
     """기획·인터뷰 프롬프트에 넣을 사진 목록 (분석 결과가 있으면 함께)"""
     analyses = analyses or {}
@@ -211,10 +272,10 @@ def plan_text(plan: dict, records: list) -> str:
                                                        for x in f["menu_board"] if isinstance(x, dict)))
     if f.get("info"):
         L.append("- 방문 정보: " + ", ".join(f"{x.get('type', '')} {x.get('value', '')}" for x in f["info"] if isinstance(x, dict)))
-    L.append("- 섹션 (순서대로):")
+    L.append("- 섹션 (순서대로, 섹션마다 ▶ 소제목. 사진 묶음 하나가 끝날 때마다 그 묶음에 대한 글 1~3문장):")
     for i, s in enumerate(plan.get("sections", []), 1):
         ph = ", ".join(f"{p}={by_id[p]['file']}" for p in s["photos"] if p in by_id) or "사진 없음"
-        L.append(f"  {i}. ▶ {s['title']} — {s.get('role', '')} | 사진 [{LAYOUT_LABEL.get(s['layout'], s['layout'])}]: {ph}")
+        L.append(f"  {i}. ▶ {s['title']} — {s.get('role', '')} | 사진 묶음 [{LAYOUT_LABEL.get(s['layout'], s['layout'])}]: {ph}")
         for pt in s.get("points", [])[:5]:
             L.append(f"     · {pt}")
     if plan.get("to_confirm"):

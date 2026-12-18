@@ -18,10 +18,10 @@ import time
 
 from config import POST_TYPES
 from domain.parser import parse_post
-from domain.prompts import (ANALYZE_PLAN_PROMPT, PHOTO_ANALYSIS_PROMPT, PLAN_PROMPT, REVIEW_V3_PROMPT,
-                            SMART_INTERVIEW_PROMPT)
-from domain.storyline import (ANGLES, MERGE_MAX, batches, normalize_plan, parse_analyses, plan_text, records_text,
-                              validate_storyline)
+from domain.prompts import (ANALYZE_PLAN_PROMPT, LAYOUT_FIX_PROMPT, PHOTO_ANALYSIS_PROMPT, PLAN_PROMPT,
+                            REVIEW_V3_PROMPT, SMART_INTERVIEW_PROMPT)
+from domain.storyline import (ANGLES, MERGE_MAX, batches, layout_problems, normalize_plan, parse_analyses, plan_text,
+                              records_text, validate_storyline)
 from services.llm import extract_json
 
 STAGES = [("plan", "사진 분석·글 기획"), ("write", "기획대로 원고 쓰기"), ("edit", "사람처럼 편집·사실 보존 검사")]
@@ -226,7 +226,24 @@ def stage_write(ask, inp: dict, planned: dict) -> dict:
     post = parse_post(raw)
     if not post.get("본문") or len(post["본문"]) < 80:
         raise RuntimeError("원고가 비어 있어요")
+    probs = layout_problems(post["본문"], plan, int(inp.get("lo") or 0))
+    fixed_layout = False
+    if probs:                                          # 배치가 무너졌으면 1번만 다시 짜기 (나아졌을 때만 바꿈)
+        try:
+            raw2, _ = m(LAYOUT_FIX_PROMPT, "[고칠 점]\n" + "\n".join(f"- {p}" for p in probs) +
+                        f"\n\n[글 기획]\n{plan_text(plan, records)}\n\n" + base_context(inp, planned.get("analyses")) +
+                        f"\n\n[원고]\n{raw}", temperature=0.4, max_tokens=8000, timeout=240)
+            post2 = parse_post(raw2)
+            probs2 = layout_problems(post2.get("본문", ""), plan, int(inp.get("lo") or 0))
+            if post2.get("본문") and len(probs2) < len(probs):
+                for k in ("확인후보", "차별화포인트", "해시태그"):
+                    post2[k] = post2.get(k) or post.get(k, "")
+                post2["제목목록"] = post2.get("제목목록") or post.get("제목목록", [])
+                post, probs, fixed_layout = post2, probs2, True
+        except Exception:
+            pass
     post["_meta"] = meta
+    post["_layout"] = {"problems": probs, "fixed": fixed_layout}
     return {"post": post, "prompt": user, "system": system, "meta": m.meta()}
 
 

@@ -16,13 +16,15 @@ def recs(n, groups=None):
 
 class FakeAI:
     """시스템 프롬프트로 단계를 알아보고 그럴듯한 응답을 돌려줘요. 호출 기록을 남겨요."""
-    def __init__(self, fail_on=None, broken_json=False, plan_photos=None):
+    def __init__(self, fail_on=None, broken_json=False, plan_photos=None, bad_layout=False):
         self.calls, self.fail_on, self.broken, self.plan_photos = [], fail_on, broken_json, plan_photos
+        self.bad_layout = bad_layout
 
     def __call__(self, system, user, temperature=0.5, max_tokens=6000, images=None, **kw):
-        kind = ("analyze_plan" if "그다음 아래 규칙으로" in system else "analysis" if "사진 분석가" in system
+        kind = ("layout_fix" if "[고칠 점]처럼" in system else "analyze_plan" if "그다음 아래 규칙으로" in system else "analysis" if "사진 분석가" in system
                 else "plan" if "기획한다" in system else "write" if "[글 기획]대로" in system
-                else "interview" if "인터뷰어" in system else "repair" if "JSON 형식으로만 다시" in system else "other")
+                else "interview" if "인터뷰어" in system else "repair" if "JSON 형식으로만 다시" in system
+                else "layout_fix" if "[고칠 점]처럼" in system else "other")
         self.calls.append((kind, len(images or [])))
         if self.fail_on == kind:
             raise RuntimeError("503 서버가 붐벼요")
@@ -46,12 +48,20 @@ class FakeAI:
             out = json.dumps(plan, ensure_ascii=False)
         elif kind == "interview":
             out = '{"enough": false, "questions": [{"q": "다시 갈 의향은?", "options": ["네", "글쎄요"], "why": "재방문"}]}'
-        elif kind == "write":
+        elif kind in ("write", "layout_fix"):
             import re
             plan_part = user.split("[글 기획]")[1].split("[가게 정보]")[0]
-            names = re.findall(r"P\d\d=(IMG_\d\d\.jpg)", plan_part)
-            body = ("두툼한 등심이 먼저 눈에 들어왔어요. 퇴근길에 메모해 둔 집이라 기대가 컸거든요. 첫 입부터 바삭했어요.\n\n"
-                    + "\n".join(f"[📷 사진: {n} - 등심]" for n in names) + "\n\n소스는 [✍️ 확인 필요: 소스 맛].")
+            secs = re.findall(r"▶ ([^—\n]+?) —[^\n]*?: ([^\n]*)", plan_part)
+            body = "두툼한 등심이 먼저 눈에 들어왔어요. 퇴근길에 메모해 둔 집이라 기대가 컸거든요. 첫 입부터 바삭했어요.\n\n"
+            if self.bad_layout and kind == "write":        # 소제목 없이 사진만 쭉
+                body += "\n".join(f"[📷 사진: {n} - 등심]" for _, ph in secs for n in re.findall(r"P\d\d=(IMG_\d\d\.jpg)", ph))
+            else:
+                for title, ph in secs:
+                    body += f"▶ {title.strip()}\n"
+                    for n in re.findall(r"P\d\d=(IMG_\d\d\.jpg)", ph):
+                        body += f"[📷 사진: {n} - 등심]\n"
+                    body += "등심 두께가 꽤 있어서 첫 입부터 든든했어요. 소스는 조금 짠 편이라 살짝만 찍어 먹었어요.\n\n"
+            body += "\n\n소스는 [✍️ 확인 필요: 소스 맛]."
             out = (f"===제목===\n1. 공릉 돈까스 두툼한 등심\n===본문===\n{body}\n가격은 12,000원이었어요.\n"
                    "===해시태그===\n#공릉맛집\n===확인후보===\n- 소스가 달았는지")
         else:
@@ -65,7 +75,7 @@ def base_inp(records, vision=True, **kw):
     return {"kw": "공릉 돈까스", "post_type": list(__import__("config").POST_TYPES)[0], "info": {"가게 이름": "데모돈까스"},
             "memo": "등심 12,000원. 첫 입 바삭.", "answers": "", "records": records,
             "images": [(r["file"], "b64") for r in records], "vision": vision, "model": "m", "style": "해요체",
-            "lo": 800, "hi": 1500, **kw}
+            "lo": 150, "hi": 1500, **kw}
 
 
 def test_validate_storyline_uses_every_photo_once():
@@ -264,3 +274,20 @@ def test_timeout_is_retryable_in_http_layer(monkeypatch):
     with _pt.raises(TimeoutError):
         llm.call_llm("Gemini", "gemini-x", "k", "s", "u", fallback=True)
     assert len(urls) == 2 and llm.GEMINI_FALLBACK in urls[1]        # 가벼운 모델로 1번만 바꿔 봄
+
+
+
+def test_layout_problems_catch_photo_dump_and_fix_once():
+    from domain.storyline import layout_problems, pick_for_body
+    dump = "본 포스팅은 협찬이에요.\n\n" + "\n".join(f"[📷 사진: k{i}.jpg]" for i in range(23)) + "\n\n해산물이 많았어요."
+    probs = layout_problems(dump, None, 1500)
+    assert any("연달아" in p for p in probs) and any("소제목" in p for p in probs) and any("1장당" in p for p in probs)
+    picked = pick_for_body([f"p{i:02d}.jpg" for i in range(64)], {"p63.jpg": "라면"}, 25)
+    assert len(picked) == 25 and "p63.jpg" in picked and picked == sorted(picked)
+    r = recs(9)
+    ai = FakeAI(bad_layout=True)
+    post = run_hq(ai, base_inp(r, lo=300), new_state("x"), cache={})
+    assert "layout_fix" in [k for k, _ in ai.calls] and post["_layout"]["fixed"]
+    left = layout_problems(post["본문"], post["_photo_plan"]["plan"], 300)
+    assert not any("연달아" in p or "소제목" in p for p in left), left
+    assert not photo_usage(post["본문"], [x["file"] for x in r])["missing"]

@@ -242,3 +242,24 @@ def receipt_to_fields(info: dict, current: dict) -> dict:
         if info.get(src) and not current.get(key):
             out[key] = info[src]
     return out
+
+
+def fix_layout(cfg: Settings, post: dict, problems: list, context: str, plan_txt: str = "") -> dict:
+    """무너진 배치(사진 연속·소제목 없음·글 부족)를 1번 다시 짜기. 사진 파일명이 빠지면 원래 원고 유지"""
+    from domain.prompts import LAYOUT_FIX_PROMPT
+    from domain.quality import preservation_check
+    draft = "\n".join(f"==={k}===\n{post.get(k, '')}" for k in ("제목", "본문", "해시태그", "차별화포인트", "확인후보"))
+    if not post.get("제목") and post.get("제목목록"):
+        draft = draft.replace("===제목===\n", "===제목===\n" + "\n".join(post["제목목록"]), 1)
+    raw, _ = ask(cfg, LAYOUT_FIX_PROMPT, "[고칠 점]\n" + "\n".join(f"- {p}" for p in problems) +
+                 (f"\n\n[글 기획]\n{plan_txt}" if plan_txt else "") + f"\n\n{context}\n\n[원고]\n{draft}",
+                 temperature=0.4, max_tokens=8000, timeout=240)
+    new = parse_post(raw)
+    lost = preservation_check(post.get("본문", ""), new.get("본문", ""))
+    if not new.get("본문") or any(x.startswith("사진") for x in lost):
+        raise RuntimeError("다시 짠 원고에서 사진이 빠져서 원래 원고를 그대로 뒀어요")
+    for k in ("_ai_original", "_versions", "_pipeline", "_photo_plan", "_meta", "참고자료", "이미지기획", "요약카드"):
+        if k in post:
+            new[k] = post[k]
+    new["확인후보"] = new.get("확인후보") or post.get("확인후보", "")
+    return ensure_titles(cfg, new, "")

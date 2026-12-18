@@ -16,8 +16,10 @@ from domain.pipeline import STAGES, StageError, input_hash, new_state, run_hq, s
 from domain.compare import compare_versions
 from domain.prompts import REVIEW_PROMPT, REVIEW_PROMPT_V21, build_user_prompt
 from domain.quality import recent_openings
-from domain.storyline import LAYOUT_LABEL, photo_records, photo_usage
-from domain.writer import ask, extract_receipt, extract_sponsor_rules, polish_post, receipt_to_fields, write_post
+from domain.storyline import (BODY_MAX, LAYOUT_LABEL, layout_problems, photo_records, photo_usage, pick_for_body,
+                              plan_text, sample_evenly)
+from domain.writer import (ask, extract_receipt, extract_sponsor_rules, fix_layout, polish_post, receipt_to_fields,
+                           write_post)
 from services.media import PHOTO_TYPES, make_magazine_thumbnail, prepare_images, process_photo
 from services.naver_api import blog_search, naver_local
 from services.storage import load_data
@@ -323,8 +325,18 @@ def render(cfg):
             if board["no_time"]:
                 st.caption(f"촬영 시각이 없는 사진 {board['no_time']}장은 올린 순서대로 맨 뒤에 뒀어요 "
                            "(캡처·편집본은 시각이 지워져 있어요).")
-        photo_names = [f.name for f in files]
         photo_notes = board["notes"]
+        if len(files) > BODY_MAX:                    # 너무 많으면 본문용만 골라요 (나머지는 ZIP 99_후보)
+            keep_all = st.toggle(f"고른 사진 {len(files)}장 모두 본문에 넣기", value=False, key="keep_all_photos",
+                                 help=f"네이버 맛집 후기는 보통 15~30장이에요. 끄면 메모 단 사진은 꼭 넣고, 나머지는 촬영 순서에서 "
+                                      f"고르게 {BODY_MAX}장을 골라요. 사진이 많을수록 글이 사진 나열처럼 보이고 AI 시간도 길어져요.")
+            if not keep_all:
+                body_files = pick_for_body(files, photo_notes, BODY_MAX)
+                st.caption(f"📷 본문에는 {len(body_files)}장만 써요(메모 단 사진 우선, 촬영 순서에서 고르게). "
+                           f"나머지 {len(files) - len(body_files)}장은 ZIP의 99_후보로 들어가요. "
+                           "꼭 넣고 싶은 사진엔 보드에서 메모를 달아 주세요.")
+                files = body_files
+        photo_names = [f.name for f in files]
         records = photo_records(files, photo_notes, board.get("meta"))
         if all_photos:
             st.caption(f"원고에 쓸 사진 {len(files)}장 · " + ("Gemini·Claude는 사진을 직접 보고 써요 (메뉴판 가격도 읽어요)."
@@ -506,7 +518,8 @@ def render(cfg):
                     ("\n\n[사진 파일명 - 1줄 메모]\n" + "\n".join(
                         f"[{n} - {photo_notes[n]}]" if photo_notes.get(n) else f"[{n}]" for n in photo_names)
                      if photo_names else ""))
-        images = prepare_images(files) if (files and provider != "Groq") else None
+        # 빠른 작성: 사진은 최대 12장만 직접 보여줘요(고르게). 나머지는 파일명·메모로 자리만 — 한 번에 너무 많이 보내면 시간 초과
+        images = prepare_images(sample_evenly(files, 12), max_side=1280, quality=82) if (files and provider != "Groq") else None
         if gen:
             if body_len(full_memo) < 60 and not files and not demo:
                 st.info("재료가 적어서 글이 짧게 나올 수 있어요. 인터뷰에 답하거나 사진을 올리면 좋아져요.")
@@ -617,6 +630,20 @@ def render(cfg):
                     st.caption(f"📷 고른 사진 {len(photo_names)}장이 본문에 한 번씩 모두 들어갔어요"
                                + (f" · 보드에서 뺀 사진 {len(u['unused_uploaded'])}장은 ZIP의 99_후보로 들어가요"
                                   if u["unused_uploaded"] else ""))
+            lp = layout_problems(post["본문"], (post.get("_photo_plan") or {}).get("plan"), lo)
+            if lp:
+                st.warning("🧩 **배치 확인**\n\n" + "\n".join(f"- {x}" for x in lp))
+                if st.button("🧩 배치 다시 짜기 (AI 1번)", key="fix_layout", disabled=not cfg.ai_ready,
+                             help="섹션마다 소제목, 사진 1~3장씩, 묶음마다 글 1~3문장으로 다시 짜요. 사진·가격·체험단 문구는 그대로."):
+                    with st.spinner("배치를 다시 짜는 중..."):
+                        try:
+                            pp_ = post.get("_photo_plan") or {}
+                            ptxt = plan_text(pp_["plan"], records) if pp_.get("plan") else ""
+                            ctx_txt = (f"[근거 자료]\n{evidence}" + st.session_state.get("review_evidence_sp", ""))
+                            commit_post("post", fix_layout(cfg, post, lp, ctx_txt, ptxt), pkw, "배치 다시 짜기")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"배치 다시 짜기 실패: {e}")
             score_up_tools("post", "last_prompt", "last_system", pkw, q,
                            max(8, min(st.session_state.get("post_photos", photos) or 8, 15)), False, images=images)
             show_polish_button("post", evidence + st.session_state.get("review_evidence_sp", ""), pkw, images)
